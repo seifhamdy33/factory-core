@@ -209,6 +209,18 @@ class Waiting(FlowTest):
         self.assertEqual(r["red"], {"u20": ["test", "factory/integrity"], "u21": []})
         self.assertEqual(r["merge_state"], {"u20": "BLOCKED", "u21": "BEHIND"})
 
+    def test_CycleReportedOncePerPass(self):  # bare fx: the advance pass reports it; the status table doesn't repeat it
+        self.setup_main()
+        opn = [{"number": 20, "url": "u20", "headRefName": "f/5-a", "body": "Closes #5", "isDraft": False,
+                "mergeStateStatus": "CLEAN", "statusCheckRollup": []},
+               {"number": 21, "url": "u21", "headRefName": "f/6-b", "body": "Closes #6", "isDraft": False,
+                "mergeStateStatus": "CLEAN", "statusCheckRollup": []}]
+        fake = FakeRun({"gh pr list -R o/r --state open": opn, "gh pr list": [], "gh issue view 5": {"body": "Depends on #6"},
+                        "gh issue view 6": {"body": "Depends on #5"}})
+        code, _, err, _ = self.fx_in(self.main, fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err.count("fx: dependency cycle: #20, #21 (ordered by number)"), 1, err)
+
     def test_BareFxAndShipRunAdvance(self):
         main = self.setup_main()
         wt = self.add_wt(7)
@@ -263,6 +275,33 @@ class Repair(FlowTest):
         st = self.state(wt)
         self.assertEqual((st["rebuilds"], st["repair"], st["ship"]), ({base: 1}, False, "ok"))
         self.assertIn("repaired 1", out)
+        self.assertNotIn("another fx advance is running", out + err)  # the repair's ship runs no nested pass
+
+    def test_OfflineSessionDoesNotRepair(self):  # FACTORY_NEXT (an Actions run): the conflict Blocker is the owner's
+        main, wt = self.setup_pr()
+        self.move_base("src/app.py", "x = 99\n")
+        with mock.patch.dict(os.environ, {"FACTORY_NEXT": "1"}):
+            code, out, err, launch = self.fx_in(main, self.fake, "advance")
+        self.assertEqual(code, 0, err)
+        launch.assert_not_called()
+        self.assertIsNone(fl.git(wt, "rev-parse", "--verify", "--quiet", "HEAD^2"))
+        self.assertNotIn("rebuilds", self.state(wt))
+        self.assertIn("repaired 0", out)
+
+    def test_DirtyTreeAfterARedUpdateIsListed(self):  # no conflict label: still `commit or stash`, not `CI red`
+        main, wt = self.setup_pr(labels=(), rollup=[{"name": "test", "conclusion": "FAILURE"}])
+        self.move_base("README.md", "# moved\n")
+        tmp = self.tmp / "upd"
+        git(main, "worktree", "add", "-q", "--detach", str(tmp), "f/7-thing")
+        git(tmp, "merge", "-q", "--no-edit", "main")
+        git(main, "update-ref", "refs/remotes/origin/f/7-thing", fl.git(tmp, "rev-parse", "HEAD"))
+        write(wt / "src" / "app.py", "x = 8\n")  # uncommitted work
+        _, _, err, launch = self.fx_in(main, self.fake, "advance")
+        launch.assert_not_called()
+        self.assertEqual(self.state(wt)["conflict_dirty"], str(wt), err)
+        out = self.fx_in(main, self.fake, "status")[1]
+        self.assertIn(f"- conflict: commit or stash in {wt}", out)
+        self.assertNotIn("CI red", out)
 
     def test_ConflictLaunchesOneRepairThenTheCapHolds(self):
         main, wt = self.setup_pr()
@@ -356,18 +395,14 @@ class GhSim(FakeRun):
             self.issues[n] = {"title": self.arg(c, "--title"), "body": self.arg(c, "--body"), "state": "OPEN",
                               "labels": [{"name": self.arg(c, "--label")}], "comments": [], "events": []}
             return f"https://github.com/o/r/issues/{n}\n"
-        if c[1:3] == ["issue", "edit"]:
-            i = self.issues[int(c[3])]
-            if "--add-label" in c:
-                i["labels"].append({"name": self.arg(c, "--add-label")})
-            if "--body" in c:
-                i["body"] = self.arg(c, "--body")
-            return ""
         if c[1:3] == ["issue", "close"]:
             self.issues[int(c[3])]["state"] = "CLOSED"
             return ""
         if c[1:3] == ["label", "create"]:
             return ""
+        if m := re.fullmatch(r"repos/o/r/issues\?labels=([^&]+)&state=open&per_page=100", path):
+            return json.dumps([{"number": n, "body": i["body"]} for n, i in self.issues.items()
+                               if i["state"] == "OPEN" and m[1] in {x["name"] for x in i["labels"]}])
         if m := re.fullmatch(r"repos/o/r/issues/(\d+)/comments", path):
             if "--paginate" in c:
                 return "\n".join(json.dumps(x) for x in self.issues[int(m[1])]["comments"])
@@ -383,6 +418,12 @@ class GhSim(FakeRun):
         if m := re.fullmatch(r"repos/o/r/issues/(\d+)/sub_issues", path):
             self.subs.append((int(m[1]), self.arg(c, "-F")))
             return ""
+        if (m := re.fullmatch(r"repos/o/r/issues/(\d+)/labels", path)) and "-f" in c:
+            self.issues[int(m[1])]["labels"].append({"name": self.arg(c, "-f").removeprefix("labels[]=")})
+            return "[]"
+        if (m := re.fullmatch(r"repos/o/r/issues/(\d+)", path)) and "PATCH" in c:
+            self.issues[int(m[1])]["body"] = self.arg(c, "-f").removeprefix("body=")
+            return "{}"
         if m := re.fullmatch(r"repos/o/r/issues/(\d+)", path):
             return f"id{m[1]}"
         return super().__call__(cmd, cwd, env)
@@ -466,6 +507,19 @@ class Slices(FlowTest):
         code, _, err, _ = self.fx_in(self.main, gh, "slices", "10")
         self.assertIn("#10 has no `## Slices` list\nNext: fx shape 10", err)
         self.assertEqual((gh.issues[10]["labels"], gh.issues[10]["comments"]), ([{"name": "tier:T1"}], []))
+
+    def test_EditedListFilesNothingNew(self):  # after filing, the marker wins; extra lines are reported
+        self.parent_wt()
+        gh = self.sim(parent_body(extra="4. [T1] vowels: vowels() counts vowels\n"))
+        for n in (11, 12, 13):
+            gh.issues[n] = {"title": f"Stats: s{n}", "body": "", "labels": [{"name": "tier:T1"}], "state": "OPEN",
+                            "comments": [], "events": []}
+        gh.say(10, flow.MARK + json.dumps({"slices": [11, 12, 13], "n": 3, "auto": 1, "told": []}) + " -->")
+        with mock.patch.object(flow, "start_queued"):
+            code, out, err, _ = self.fx_in(self.main, gh, "slices", "10")
+        self.assertEqual(code, 0, err)
+        self.assertIn("fx slices: #10 has slices #11, #12, #13; 1 more listed, not filed (the marker wins)", out)
+        self.assertEqual((sorted(gh.issues), gh.subs), ([10, 11, 12, 13], []))
 
     def test_BadListAndCapGetOneBlocker(self):
         for cfg, extra, want in (('project = "demo"\n', "4. word count\n", "bad slice line: 4. word count"),
@@ -566,3 +620,22 @@ class Slices(FlowTest):
         _, _, _, launch = self.fx_in(self.main, gh, "advance")
         launch.assert_not_called()
         self.assertEqual(self.queue(), [])
+
+
+class Watch(FlowTest):
+    def test_AFailedPassPrintsAndTheLoopGoesOn(self):  # never crash fx watch; Ctrl-C ends it cleanly
+        self.setup_main()
+        passes = [RuntimeError("gh down"), {"started": 1, "queued": 0, "repaired": 0}, None]
+        with mock.patch.object(flow, "advance", side_effect=passes), mock.patch.object(fx, "collect", return_value=[]), \
+                mock.patch.object(fx, "waiting", return_value=["a PR"]), \
+                mock.patch.object(flow.time, "sleep", side_effect=[None, None, KeyboardInterrupt]) as sleep:
+            code, out, err, _ = self.fx_in(self.main, FakeRun({}), "watch", "--every", "1.5m")
+        self.assertEqual(code, 0, err)
+        got = [ln[6:] for ln in out.splitlines()]
+        self.assertEqual(got, ["pass failed: RuntimeError: gh down", "started 1, queued 0, repaired 0, waiting 1", "skipped"])
+        self.assertEqual({c.args for c in sleep.call_args_list}, {(90.0,)})
+
+    def test_BadIntervalRefused(self):
+        self.setup_main()
+        code, _, err, _ = self.fx_in(self.main, FakeRun({}), "watch", "--every", "soon")
+        self.assertIn("bad --every 'soon'\nNext: use e.g. 5m, 90s or 1h", err)

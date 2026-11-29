@@ -69,8 +69,7 @@ def overlap(r, n):  # -> (m, file) for the earliest open factory issue below n s
     if not (earlier := sorted(m for m in open_issues(r) if m < int(n))):
         return None
     tracked = set((fl.git(fx.main_root(r["root"]), "ls-tree", "-r", "--name-only", "origin/HEAD") or "").split())
-    mine = files_of(r, n, tracked)
-    return next(((m, min(c)) for m in earlier if (c := mine & files_of(r, m, tracked))), None) if mine else None
+    return next(((m, min(c)) for m in earlier if (c := mine & files_of(r, m, tracked))), None) if (mine := files_of(r, n, tracked)) else None
 
 def why_wait(r, n, k=None):
     if (k := running(r) if k is None else k) >= (cap := r["cfg"]["authority"]["max_parallel_sessions"]):
@@ -153,7 +152,7 @@ def repair(r, acts):
         acts["repaired"] += 1
         if clean and not red:
             try:
-                fx.cmd_ship(argparse.Namespace(id=fx.ref_of(r, i)))
+                fx.cmd_ship(argparse.Namespace(id=fx.ref_of(r, i), advance=False))  # this pass goes on
             except fx.Refused as e:
                 print(f"fx advance: shipping the merge of {fx.ref_of(r, i)} failed: {e}", file=sys.stderr)
             continue
@@ -211,7 +210,7 @@ def file_slices(r, p, iss, text):
     m = m or {"slices": [], "n": len(good), "auto": 0, "told": []}
     for lb in ("factory:parent", *sorted({f"tier:T{t}" for t, _, _ in good})):
         fx.run(["gh", "label", "create", lb, "-R", r["repo"], "--force"])
-    fx.run(["gh", "issue", "edit", p, "-R", r["repo"], "--add-label", "factory:parent"])
+    fx.run(["gh", "api", f"repos/{r['repo']}/issues/{p}/labels", "-f", "labels[]=factory:parent"])  # REST: `gh issue edit` times out
     for k, (t, title, done) in list(enumerate(good[:m["n"]], 1))[len(m["slices"]):]:
         body = f"Parent: #{p}\nSlice {k} of {m['n']}\n" + (f"Depends on #{m['slices'][-1]}\n" if m["slices"] else "") + f"Done when: {done}\n"
         url = fx.run(["gh", "issue", "create", "-R", r["repo"], "--title", f"{iss['title']}: {title}", "--label", f"tier:T{t}", "--body", body])
@@ -245,7 +244,7 @@ def approvals(r):  # a shape worktree whose spec lists slices: file them once ap
 def chain(r):  # each open factory:parent: its progress, a close when done, else its next slice queued or one stop
     au, q, merged = r["cfg"]["authority"], load_queue(r), {fl.parse_issue(r["cfg"]["branch"], x["headRefName"]): x
                                                            for x in r["prs"] if x["state"] == "MERGED"}
-    for par in fx.gh_json("issue", "list", "-R", r["repo"], "--label", "factory:parent", "--state", "open", "--json", "number,body") or []:
+    for par in [x for x in fx.gh_json("api", f"repos/{r['repo']}/issues?labels=factory:parent&state=open&per_page=100") or [] if "pull_request" not in x]:
         p, body = par["number"], (par["body"] or "").replace("\r\n", "\n")
         cid, m, asked, answered = parent_state(r, p)
         if not m:
@@ -254,7 +253,7 @@ def chain(r):  # each open factory:parent: its progress, a close when done, else
         lines = "\n".join(f"- [{' ' if s['state'] == 'OPEN' else 'x'}] #{s['number']} {s['title']}" for s in ss)
         new = re.sub(r"\s*<!-- factory:progress -->.*<!-- /factory:progress -->", "", body, flags=re.S).rstrip()
         if (new := f"{new}\n\n<!-- factory:progress -->\n{lines}\n<!-- /factory:progress -->") != body.rstrip():
-            fx.run(["gh", "issue", "edit", p, "-R", r["repo"], "--body", new])
+            fx.run(["gh", "api", f"repos/{r['repo']}/issues/{p}", "-X", "PATCH", "-f", f"body={new}"])
         if not (todo := [(k, s) for k, s in enumerate(ss, 1) if s["state"] == "OPEN"]):
             fx.run(["gh", "issue", "comment", p, "-R", r["repo"], "--body", f"## Slices done\n{lines}"])
             fx.run(["gh", "issue", "close", p, "-R", r["repo"], "--reason", "completed"])
@@ -297,6 +296,8 @@ def advance(cwd="."):
     try:
         acts = {"started": 0, "queued": 0, "repaired": 0}
         for r in fx.collect(cwd, more=True):
+            if r.get("cycle"):  # once per pass (bare fx's status table doesn't repeat it)
+                print(f"fx: dependency cycle: {', '.join(f'#{n}' for n in r['cycle'])} (ordered by number)", file=sys.stderr)
             clean_merged(r)
             repair(r, acts)
             approvals(r)
@@ -318,9 +319,7 @@ def enrich(r):
            if not p.get("isDraft") and (i := fl.parse_issue(r["cfg"]["branch"], p["headRefName"]))]
     bodies = {p["issue"]: (fx.gh_json("issue", "view", p["issue"], "-R", r["repo"], "--json", "body") or {}).get("body")
               for p in prs} if len(prs) > 1 else {}
-    order, cycle = fl.queue_order(prs, bodies)
-    if cycle:
-        print(f"fx: dependency cycle: {', '.join(f'#{n}' for n in cycle)} (ordered by number)", file=sys.stderr)
+    order, r["cycle"] = fl.queue_order(prs, bodies)
     r["queue_pos"] = {p["url"]: k for k, p in enumerate(order, 1)}
     r["merge_state"] = {p["url"]: p.get("mergeStateStatus") for p in prs}
     r["red"] = {p["url"]: [c.get("name") or c.get("context") for c in p.get("statusCheckRollup") or []
@@ -329,9 +328,9 @@ def enrich(r):
 def pr_line(r, p, st, ref):
     """bare fx's line for an open factory PR: conflict, CI red (C2), behind, merge queue position, else review/merge."""
     url, labels = p["url"], {lb["name"] for lb in p["labels"]}
+    if dirty := st.get("conflict_dirty"):  # a repair (conflict, or red after a base update) waits for a clean tree
+        return f"conflict: commit or stash in {dirty}"
     if CONFLICT in labels:  # no local worktree (GitHub, another machine) or out of rebuilds: the Blocker is the owner's
-        if dirty := st.get("conflict_dirty"):
-            return f"conflict: commit or stash in {dirty}"
         spent = not st or max([0, *(st.get("rebuilds") or {}).values()]) >= r["cfg"]["authority"]["max_rebuilds"]
         return f"conflict: fx build {ref}" if spent else f"conflict: fx advance repairs {ref}"
     if red := r.get("red", {}).get(url):

@@ -558,7 +558,7 @@ Tasks:
 Tasks:
 1. Agent identity per `docs/decisions.md`: agents act as the owner (D1, D25). The factory sets no permission rules (D23) and needs no second account, scoped token or ruleset (D25); the user's own setup keeps agents from merging.
 2. The gate logic is the composite action `ci/` (D15). Making its checks required is optional hardening (3.12, D25).
-3. Merger workflow (3.11) and merger App.
+3. Merger workflow (3.11) and merger App. D30 (after Phase 3) adds its merge queue (`update-branch`, `Depends on` order), plus parallel sessions, conflict repair and slices in `fx advance`.
 4. Environments on the pilot: `staging`, and `production` with the owner as reviewer and the only prod secrets (3.12). Ruleset and CODEOWNERS are optional (D25). Ask first.
 5. Staging auto-deploy on merge, plus staging smoke.
 6. **G1, changed-line coverage, before any auto-merge.**
