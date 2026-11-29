@@ -252,10 +252,12 @@ def cmd_ship(a):
         title = None if pr else gh_json("issue", "view", n, *repo, "--json", "title")["title"]
         url = pr["url"] if pr else run(["gh", "pr", "create", *repo, "--head", w["branch"], "--title", title, *bf,
                                         "--label", f"tier:T{t}"], w["root"]).splitlines()[-1]
+        if w["state"].get("repair"):  # D30: a repaired conflict rejoins the merge queue
+            run(["gh", "pr", "edit", url, *repo, "--remove-label", flow.CONFLICT], w["root"])
     except Refused:
         fl.save_state(w, ship=f"failed:{stage}")
         raise
-    fl.save_state(w, pr=url, ship="ok")
+    fl.save_state(w, pr=url, ship="ok", repair=False)
     ledger(w, url)
     print(url)
     print(f"Next: as {cfg['authority']['approver'] or 'the approver'}, review the spec on {url} and add label {LABEL}."

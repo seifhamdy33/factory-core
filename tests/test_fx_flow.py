@@ -226,3 +226,88 @@ class Waiting(FlowTest):
             code, _, err, _ = self.fx_in(wt, fake, "ship", "7", verify=self.OK)
         self.assertEqual(code, 0)  # the ship itself succeeded
         self.assertIn("fx ship: fx advance failed afterwards: RuntimeError: gh down", err)
+
+
+class Repair(FlowTest):
+    U = "https://github.com/o/r/pull/12"
+
+    def setup_pr(self, labels=("factory:conflict",), rollup=()):
+        main = self.setup_main()
+        wt = self.add_wt(7, changes={"src/app.py": "x = 7\n"}, pr=self.U, ship="ok")
+        write(wt / ".factory" / "work" / "7" / "packet.md", tfx.PACKET)
+        git(wt, "update-ref", "refs/remotes/origin/f/7-thing", "HEAD")  # pushed
+        listed = pr(12, "f/7-thing", labels=labels, repo="r")
+        opn = [{"number": 12, "url": self.U, "headRefName": "f/7-thing", "body": "Closes #7", "isDraft": False,
+                "mergeStateStatus": "DIRTY", "statusCheckRollup": list(rollup)}]
+        self.fake = FakeRun({"gh pr list -R o/r --state open": opn, "gh pr list": [listed], "gh issue view": issue(7)})
+        return main, wt
+
+    def move_base(self, rel, text):  # another PR merged into main: origin/HEAD moves
+        write(self.main / rel, text)
+        git(self.main, "commit", "-qam", "sibling")
+        git(self.main, "update-ref", "refs/remotes/origin/main", "HEAD")
+        return fl.git(self.main, "rev-parse", "HEAD")
+
+    def state(self, wt):
+        return fl.load_json(wt / ".factory" / "work" / "7" / "state.json")
+
+    def test_CleanMergeShipsAndDropsTheLabel(self):
+        main, wt = self.setup_pr()
+        base = self.move_base("README.md", "# moved\n")
+        code, out, err, launch = self.fx_in(main, self.fake, "advance", verify=self.OK)
+        self.assertEqual(code, 0, err)
+        launch.assert_not_called()
+        self.assertEqual(fl.git(wt, "rev-parse", "HEAD^2"), base)  # the base merged in
+        self.assertTrue(self.fake.has("git", "push", "-u", "origin", "f/7-thing"))
+        self.assertTrue(self.fake.has("gh", "pr", "edit", self.U, "-R", "o/r", "--remove-label", "factory:conflict"))
+        st = self.state(wt)
+        self.assertEqual((st["rebuilds"], st["repair"], st["ship"]), ({base: 1}, False, "ok"))
+        self.assertIn("repaired 1", out)
+
+    def test_ConflictLaunchesOneRepairThenTheCapHolds(self):
+        main, wt = self.setup_pr()
+        base = self.move_base("src/app.py", "x = 99\n")
+        code, out, err, launch = self.fx_in(main, self.fake, "advance")
+        self.assertEqual(code, 0, err)
+        w, prompt, phase = launch.call_args.args
+        self.assertEqual((w["root"], phase), (wt, "build"))
+        self.assertEqual(prompt, "Resolve the merge with `origin/main` (conflicted files: src/app.py; failing checks: none)."
+                                 " Keep the spec and the locked acceptance tests unchanged. Then run `fx ship`.")
+        for ch in '<>|&%"':
+            self.assertNotIn(ch, prompt)  # claude is a .CMD on Windows
+        st = self.state(wt)
+        self.assertEqual((st["rebuilds"], st["phase"], st["stop"], st["repair"]), ({base: 1}, "build", {}, True))
+        code, _, _, launch = self.fx_in(main, self.fake, "advance")  # same base, max_rebuilds = 1: the Blocker stays
+        launch.assert_not_called()
+        self.assertEqual(self.state(wt)["rebuilds"], {base: 1})
+        _, out, _, _ = self.fx_in(main, self.fake, "status")
+        self.assertIn("- conflict: fx build 7", out)
+
+    def test_DirtyTreeIsNotMerged(self):
+        main, wt = self.setup_pr()
+        self.move_base("README.md", "# moved\n")
+        write(wt / "src" / "app.py", "x = 8\n")  # uncommitted work
+        code, _, err, launch = self.fx_in(main, self.fake, "advance")
+        self.assertEqual(code, 0, err)
+        launch.assert_not_called()
+        self.assertIsNone(fl.git(wt, "rev-parse", "--verify", "--quiet", "HEAD^2"))  # no merge commit
+        self.assertEqual(self.state(wt)["conflict_dirty"], str(wt))
+        self.assertIn(f"- conflict: commit or stash in {wt}", self.fx_in(main, self.fake, "status")[1])
+
+    def test_RedAfterABaseUpdateRebuildsOnce(self):  # the merger updated the branch and CI went red
+        main, wt = self.setup_pr(labels=(), rollup=[{"name": "test", "conclusion": "FAILURE"}])
+        self.move_base("README.md", "# moved\n")
+        tmp = self.tmp / "upd"
+        git(main, "worktree", "add", "-q", "--detach", str(tmp), "f/7-thing")
+        git(tmp, "merge", "-q", "--no-edit", "main")  # what update-branch pushes
+        git(main, "update-ref", "refs/remotes/origin/f/7-thing", fl.git(tmp, "rev-parse", "HEAD"))
+        code, _, err, launch = self.fx_in(main, self.fake, "advance")
+        self.assertEqual(code, 0, err)
+        self.assertIn("(conflicted files: none; failing checks: test)", launch.call_args.args[1])
+        self.assertEqual(fl.git(wt, "rev-parse", "HEAD"), fl.git(tmp, "rev-parse", "HEAD"))  # took the merger's update
+        self.assertIs(self.state(wt)["repair"], False)  # no label to remove at ship
+        launch.reset_mock()
+        git(main, "update-ref", "refs/remotes/origin/f/7-thing", fl.git(wt, "rev-parse", "HEAD"))  # red, nobody else pushed: C2 only
+        fl.save_state(fl.repo_ctx(wt), rebuilds={})
+        self.fx_in(main, self.fake, "advance")
+        launch.assert_not_called()

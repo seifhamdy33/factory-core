@@ -121,6 +121,49 @@ def clean_merged(r):  # bare fx's old step: clean merged worktrees with a clean 
             except fx.Refused as e:
                 print(f"fx: could not clean {fx.ref_of(r, i)}: {e}", file=sys.stderr)
 
+def repair(r, acts):
+    """A PR with factory:conflict, or red after a base update: merge origin/HEAD in its worktree, at most max_rebuilds
+    times per base. A clean merge ships; conflicts or red checks get one build session. Local only (not on Actions)."""
+    au, main, k, fetched = r["cfg"]["authority"], fx.main_root(r["root"]), None, False
+    for i, w in r["wts"].items():
+        p, st, path = next((p for p in r["prs"] if p["state"] == "OPEN" and p["url"] == w["state"].get("pr")), None), w["state"], Path(w["path"])
+        conflict, red = p and CONFLICT in {lb["name"] for lb in p["labels"]}, p and r.get("red", {}).get(p["url"])
+        if not (conflict or red) or os.environ.get("FACTORY_NEXT"):
+            continue
+        if not fetched:
+            fetched = fx.run(["git", "fetch", "origin"], main) is not None
+        b = st.get("branch")
+        updated = bool(red) and fl.git(path, "rev-parse", "HEAD") != fl.git(path, "rev-parse", f"origin/{b}") \
+            and fl.git(path, "merge-base", "--is-ancestor", "HEAD", f"origin/{b}") is not None  # someone else pushed: the merger
+        if not (conflict or updated):
+            continue
+        base, rb, ctx = fl.git(main, "rev-parse", "origin/HEAD"), dict(st.get("rebuilds") or {}), fl.repo_ctx(path)
+        if rb.get(base, 0) >= au["max_rebuilds"]:
+            continue  # the Blocker stays the owner's: `conflict: fx build <n>`
+        if fl.git(path, "status", "--porcelain", "-uno"):
+            fl.save_state(ctx, conflict_dirty=str(path))
+            continue
+        if (k := running(r) if k is None else k) >= au["max_parallel_sessions"]:
+            print(f"fx advance: repair of {fx.ref_of(r, i)} waits: {k} sessions running")
+            continue
+        if updated:
+            fl.git(path, "merge", "--ff-only", f"origin/{b}")
+        clean = fl.git(path, "merge", "--no-edit", "origin/HEAD") is not None
+        fl.save_state(ctx, rebuilds=rb | {base: rb.get(base, 0) + 1}, conflict_dirty=None, repair=conflict)
+        acts["repaired"] += 1
+        if clean and not red:
+            try:
+                fx.cmd_ship(argparse.Namespace(id=fx.ref_of(r, i)))
+            except fx.Refused as e:
+                print(f"fx advance: shipping the merge of {fx.ref_of(r, i)} failed: {e}", file=sys.stderr)
+            continue
+        files = ", ".join((fl.git(path, "diff", "--name-only", "--diff-filter=U") or "").split()) or "none"
+        fl.save_state(ctx, phase="build", stop={})  # H4 caps the repair session
+        fx.launch(fl.repo_ctx(path), f"Resolve the merge with `{fl.git(main, 'rev-parse', '--abbrev-ref', 'origin/HEAD')}` (conflicted"
+                  f" files: {files}; failing checks: {', '.join(map(str, red or [])) or 'none'}). Keep the spec and the locked"
+                  " acceptance tests unchanged. Then run `fx ship`.", "build")
+        k += 1
+
 def advance(cwd="."):
     """One idempotent pass per repo: clean, repair, slices, queued starts. -> counts, or None if another pass holds
     the machine lock (watch plus bare fx)."""
@@ -130,8 +173,9 @@ def advance(cwd="."):
         return None
     try:
         acts = {"started": 0, "queued": 0, "repaired": 0}
-        for r in fx.collect(cwd):
+        for r in fx.collect(cwd, more=True):
             clean_merged(r)
+            repair(r, acts)
             start_queued(r, acts)
         return acts
     finally:
