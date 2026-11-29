@@ -50,4 +50,7 @@ if none). Act on them, and rename a Blocker the owner has answered to `## Blocke
 ## Rules
 - Never rebase, force-push, merge or push. `fx ship` pushes, after the build. Never add the `spec-approved` label.
 - Make every acceptance check concrete and runnable: the spec decides what "done" means for the build.
-- If the issue is too big for one PR, list slices under `## Slices` in the spec and shape only the first.
+- If the issue is too big for one PR, write `## Slices` in the spec (T1: the issue's block), one numbered line per
+  slice: `1. [T1] <title>: <done when>`, each tiered by the same rules. Shape no slice and write no tests. Stop with
+  a Blocker asking the owner to approve the slices: a reply approves T0/T1 slices; any T2 or T3 slice needs the
+  `slices-approved` label. fx then files them as sub-issues and starts them in order.

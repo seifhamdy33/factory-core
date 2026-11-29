@@ -96,8 +96,8 @@ def start_queued(r, acts):  # queue order; closed issues drop out; a refused sta
     k = running(r)
     for e in list(q):
         iss = fx.gh_json("issue", "view", e["issue"], "-R", r["repo"], "--json", "state")
-        if iss["state"] != "OPEN":
-            q.remove(e)
+        if iss["state"] != "OPEN" or e.get("parent") and fx.gh_json("issue", "view", e["parent"], "-R", r["repo"], "--json", "state")["state"] != "OPEN":
+            q.remove(e)  # closed, or a slice whose parent was closed
         elif not (why := why_wait(r, e["issue"], k)):
             try:
                 fx.cmd_shape(argparse.Namespace(ref=fx.ref_of(r, e["issue"]), force=True))
@@ -164,6 +164,129 @@ def repair(r, acts):
                   " acceptance tests unchanged. Then run `fx ship`.", "build")
         k += 1
 
+SLICE, MARK = re.compile(r"^\d+\. \[T([0-3])\] (.+?): (.+)$"), "<!-- factory-slices: "
+
+def slice_list(text):  # the spec's `## Slices` (that exact heading) -> ([(tier, title, done when)], bad lines)
+    rows = [ln.strip() for ln in (fl.load_spec(text=text or "")[2].get("Slices") or "").splitlines() if ln.strip()]
+    return [m.groups() for ln in rows if (m := SLICE.match(ln))], [ln for ln in rows if not SLICE.match(ln)]
+
+def owners(r):
+    return {x.lower() for x in (os.environ.get("FACTORY_OWNER") or fx.run(["gh", "api", "user", "--jq", ".login"]),
+                                r["cfg"]["authority"]["approver"]) if x}
+
+def parent_state(r, p):
+    """-> (marker comment id, marker, asked, answered). Only the owner's marker counts. asked: a Blocker after the
+    marker (any, before one exists); answered: an owner comment after the last of them (D28's rule)."""
+    cs, who = [json.loads(x) for x in fx.run(["gh", "api", "--paginate", f"repos/{r['repo']}/issues/{p}/comments", "--jq",
+               '.[] | [.id, .user.login // "ghost", (.body // "" | gsub("\\r"; ""))] | tojson']).split("\n") if x], owners(r)
+    at, cid, m = next(((i, c[0], json.loads(c[2][len(MARK):-4])) for i, c in enumerate(cs)
+                       if c[1].lower() in who and c[2].startswith(MARK)), (-1, None, None))
+    asks = [i for i, c in enumerate(cs) if i > at and c[2].lstrip().startswith("## Block") and (c[1].lower() in who or c[1].endswith("[bot]"))]
+    return cid, m, bool(asks), bool(asks) and any(c[1].lower() in who and not c[2].lstrip().startswith(("## Block", MARK))
+                                                  for c in cs[asks[-1] + 1:])
+
+def blocker(r, n, text):
+    fx.run(["gh", "issue", "comment", n, "-R", r["repo"], "--body", f"## Blocker\n{text}"])
+
+def save_marker(r, p, cid, m):  # the parent's state, in one comment edited in place: any machine can advance it
+    body = f"{MARK}{json.dumps(m)} -->"
+    if cid:
+        fx.run(["gh", "api", f"repos/{r['repo']}/issues/comments/{cid}", "-X", "PATCH", "-f", f"body={body}"])
+        return cid
+    return json.loads(fx.run(["gh", "api", f"repos/{r['repo']}/issues/{p}/comments", "-f", f"body={body}"]))["id"]
+
+def spec_text(r, n, iss):  # a T2/T3 parent's spec file in its worktree, else the issue body (its factory:spec block)
+    w = r["wts"].get(str(n))
+    return (Path(w["path"]) / sf).read_text("utf-8") if w and (sf := fx.spec_file(Path(w["path"]), r["cfg"], n)) else iss["body"]
+
+def file_slices(r, p, iss, text):
+    """fx slices: file each slice as a sub-issue, recorded in the marker at once (a rerun never files twice); clean the parent."""
+    good, bad, au = *slice_list(text), r["cfg"]["authority"]
+    if not good and not bad:  # never a parent with no slices: the next advance would close it
+        fx.refuse(f"#{p} has no `## Slices` list", f"fx shape {p}")
+    if why := f"bad slice line: {bad[0]}" if bad else f"{len(good)} slices > max_slices {au['max_slices']}" if len(good) > au["max_slices"] else None:
+        blocker(r, p, f"{why}. Fix `## Slices` (one line per slice: `1. [T1] <title>: <done when>`), then reply.")
+        fx.refuse(f"#{p}: {why}", f"fix ## Slices, then fx slices {p}")
+    cid, m, _, _ = parent_state(r, p)
+    m = m or {"slices": [], "n": len(good), "auto": 0, "told": []}
+    for lb in ("factory:parent", *sorted({f"tier:T{t}" for t, _, _ in good})):
+        fx.run(["gh", "label", "create", lb, "-R", r["repo"], "--force"])
+    fx.run(["gh", "issue", "edit", p, "-R", r["repo"], "--add-label", "factory:parent"])
+    for k, (t, title, done) in list(enumerate(good[:m["n"]], 1))[len(m["slices"]):]:
+        body = f"Parent: #{p}\nSlice {k} of {m['n']}\n" + (f"Depends on #{m['slices'][-1]}\n" if m["slices"] else "") + f"Done when: {done}\n"
+        url = fx.run(["gh", "issue", "create", "-R", r["repo"], "--title", f"{iss['title']}: {title}", "--label", f"tier:T{t}", "--body", body])
+        s = int(url.strip().rsplit("/", 1)[1])
+        sid = fx.run(["gh", "api", f"repos/{r['repo']}/issues/{s}", "--jq", ".id"])
+        fx.run(["gh", "api", f"repos/{r['repo']}/issues/{p}/sub_issues", "-X", "POST", "-F", f"sub_issue_id={sid}"])
+        m["slices"].append(s)
+        cid = save_marker(r, p, cid, m)
+    print(f"fx slices: #{p} has slices {', '.join(f'#{s}' for s in m['slices'])}" + (
+        f"; {len(good) - m['n']} more listed, not filed (the marker wins)" if len(good) > m["n"] else ""))
+    if w := r["wts"].pop(str(p), None):  # the parent's shape session and worktree are done
+        try:
+            fx.clean(fl.repo_ctx(w["path"]), str(p), None)
+        except fx.Refused as e:
+            print(f"fx slices: could not clean #{p}'s worktree: {e}", file=sys.stderr)
+
+def approvals(r):  # a shape worktree whose spec lists slices: file them once approved after its Blocker (D28, D30)
+    for i, w in list(r["wts"].items()):
+        iss = w["state"].get("phase") == "shape" and fx.gh_json("issue", "view", i, "-R", r["repo"], "--json", "title,body,labels")
+        if not iss or not any(slice_list(text := spec_text(r, i, iss))) or "factory:parent" in (lbs := {x["name"] for x in iss["labels"]}):
+            continue
+        answered = parent_state(r, i)[3]
+        by = fx.run(["gh", "api", "--paginate", f"repos/{r['repo']}/issues/{i}/events", "--jq", '.[] | select(.event == "labeled"'
+                     ' and .label.name == "slices-approved") | .actor.login']).lower().split()
+        if ("slices-approved" in lbs and set(by) & owners(r)) or (answered and all(int(t) < 2 for t, _, _ in slice_list(text)[0])):
+            try:
+                file_slices(r, i, iss, text)
+            except fx.Refused as e:  # a bad list: its Blocker is on the issue
+                print(f"fx advance: {e}", file=sys.stderr)
+
+def chain(r):  # each open factory:parent: its progress, a close when done, else its next slice queued or one stop
+    au, q, merged = r["cfg"]["authority"], load_queue(r), {fl.parse_issue(r["cfg"]["branch"], x["headRefName"]): x
+                                                           for x in r["prs"] if x["state"] == "MERGED"}
+    for par in fx.gh_json("issue", "list", "-R", r["repo"], "--label", "factory:parent", "--state", "open", "--json", "number,body") or []:
+        p, body = par["number"], (par["body"] or "").replace("\r\n", "\n")
+        cid, m, asked, answered = parent_state(r, p)
+        if not m:
+            continue
+        ss = [fx.gh_json("issue", "view", s, "-R", r["repo"], "--json", "number,title,state,labels,body") for s in m["slices"]]
+        lines = "\n".join(f"- [{' ' if s['state'] == 'OPEN' else 'x'}] #{s['number']} {s['title']}" for s in ss)
+        new = re.sub(r"\s*<!-- factory:progress -->.*<!-- /factory:progress -->", "", body, flags=re.S).rstrip()
+        if (new := f"{new}\n\n<!-- factory:progress -->\n{lines}\n<!-- /factory:progress -->") != body.rstrip():
+            fx.run(["gh", "issue", "edit", p, "-R", r["repo"], "--body", new])
+        if not (todo := [(k, s) for k, s in enumerate(ss, 1) if s["state"] == "OPEN"]):
+            fx.run(["gh", "issue", "comment", p, "-R", r["repo"], "--body", f"## Slices done\n{lines}"])
+            fx.run(["gh", "issue", "close", p, "-R", r["repo"], "--reason", "completed"])
+            continue
+        (k, nxt), n = todo[0], str(todo[0][1]["number"])
+        if asked and not answered or n in r["wts"] or any(str(e["issue"]) == n for e in q):
+            continue
+        if answered and "cap" in m["told"]:  # the owner replied to `continue?`
+            m["auto"], m["told"] = 0, [x for x in m["told"] if x != "cap"]
+        rose = [f"slice {j} computed T{t}" for j, s in enumerate(ss, 1)
+                if (x := merged.get(str(s["number"]))) and (t := fx.label_tier(x["labels"], 0)) > fx.label_tier(s["labels"], 0)]
+        stop = (f"slice {k} is T3: run its interview" if fx.label_tier(nxt["labels"], 1) >= 3 else next((x for x in rose if x not in m["told"]), None)
+                or (f"continue? {m['auto']} slices ran unattended" if m["auto"] >= au["max_auto_slices"] else None))
+        if stop:
+            if (key := "cap" if stop.startswith("continue") else stop) not in m["told"]:
+                blocker(r, p, f"{stop}. fx advance stopped the slices of #{p}; reply to go on.")
+                m["told"].append(key)
+                save_marker(r, p, cid, m)
+            continue
+        if any(fx.gh_json("issue", "view", d, "-R", r["repo"], "--json", "state")["state"] == "OPEN" for d in fl.deps(nxt["body"])):
+            continue  # an extra `Depends on` the owner added
+        q.append({"issue": n, "phase": "shape", "reason": f"slice {k} of {len(ss)} of #{p}", "queued_at": fl.now(), "force": False, "parent": p})
+        save_queue(r, q)
+        m["auto"] += 1
+        save_marker(r, p, cid, m)
+
+def cmd_slices(a):
+    ctx, n, _ = fx.resolve(a.ref)
+    r, iss = fx.entry(ctx), fx.gh_json("issue", "view", n, "-R", ctx["repo"], "--json", "title,body,labels")
+    file_slices(r, n, iss, spec_text(r, n, iss))
+    advance()  # queues and starts slice 1
+
 def advance(cwd="."):
     """One idempotent pass per repo: clean, repair, slices, queued starts. -> counts, or None if another pass holds
     the machine lock (watch plus bare fx)."""
@@ -176,6 +299,8 @@ def advance(cwd="."):
         for r in fx.collect(cwd, more=True):
             clean_merged(r)
             repair(r, acts)
+            approvals(r)
+            chain(r)
             start_queued(r, acts)
         return acts
     finally:

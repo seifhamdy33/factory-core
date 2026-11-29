@@ -281,7 +281,8 @@ def cmd_clean(a):
     clean(w, n, pr["url"])
 
 def clean(w, n, url):  # archive the notes and packet, stop the sessions, remove the worktree and branch
-    ledger(w, url)  # replaces the row, so review fixes after ship are counted
+    if url:  # replaces the row, so review fixes after ship are counted; a sliced parent has no PR (D30)
+        ledger(w, url)
     arch = fl.home() / "archive" / w["repo"] / n
     arch.mkdir(parents=True, exist_ok=True)
     for f in (fl.notes_path(w), w["work"] / "packet.md"):

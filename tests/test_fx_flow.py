@@ -1,5 +1,5 @@
 """bin/fx_flow.py (D30): the parallel cap and queue, overlap, fx advance, the waiting lines, repair and slices."""
-import contextlib, json, os
+import contextlib, json, os, re
 from pathlib import Path
 from unittest import mock
 
@@ -311,3 +311,258 @@ class Repair(FlowTest):
         fl.save_state(fl.repo_ctx(wt), rebuilds={})
         self.fx_in(main, self.fake, "advance")
         launch.assert_not_called()
+
+
+class GhSim(FakeRun):
+    """A small stateful GitHub for the slice flow: issues with labels, comments, label events and sub-issues.
+    Other gh calls fall back to FakeRun's table; git runs for real (fetch and push faked)."""
+
+    def __init__(self, issues, prs=(), gh=None):
+        super().__init__(gh)
+        self.issues, self.prs, self.subs, self.next_id = issues, list(prs), [], 100
+        for i in issues.values():
+            for k, v in (("state", "OPEN"), ("labels", []), ("comments", []), ("events", [])):
+                i.setdefault(k, v)
+
+    def say(self, n, body, who="owner"):
+        self.next_id += 1
+        self.issues[int(n)]["comments"].append([self.next_id, who, body])
+        return self.next_id
+
+    @staticmethod
+    def arg(cmd, flag):
+        return cmd[cmd.index(flag) + 1]
+
+    def __call__(self, cmd, cwd=None, env=None):
+        c = [str(x) for x in cmd]
+        if c[0] != "gh" or (c[1] == "pr" and c[2] != "list") or c[:3] == ["gh", "api", "user"]:
+            return super().__call__(cmd, cwd, env)
+        self.calls.append(c)
+        path = next((x for x in c[2:] if x.startswith("repos/")), "")
+        if c[1:3] == ["pr", "list"]:
+            return json.dumps(self.prs)
+        if c[1:3] == ["issue", "view"]:
+            i = self.issues[int(c[3])]
+            return json.dumps({"number": int(c[3]), "author": {"login": "owner"},
+                               **{k: v for k, v in i.items() if k not in ("comments", "events")}})
+        if c[1:3] == ["issue", "list"]:
+            lb = self.arg(c, "--label")
+            return json.dumps([{"number": n, "body": i["body"]} for n, i in self.issues.items()
+                               if i["state"] == "OPEN" and lb in {x["name"] for x in i["labels"]}])
+        if c[1:3] == ["issue", "comment"]:
+            return str(self.say(c[3], self.arg(c, "--body")))
+        if c[1:3] == ["issue", "create"]:
+            n = max(self.issues) + 1
+            self.issues[n] = {"title": self.arg(c, "--title"), "body": self.arg(c, "--body"), "state": "OPEN",
+                              "labels": [{"name": self.arg(c, "--label")}], "comments": [], "events": []}
+            return f"https://github.com/o/r/issues/{n}\n"
+        if c[1:3] == ["issue", "edit"]:
+            i = self.issues[int(c[3])]
+            if "--add-label" in c:
+                i["labels"].append({"name": self.arg(c, "--add-label")})
+            if "--body" in c:
+                i["body"] = self.arg(c, "--body")
+            return ""
+        if c[1:3] == ["issue", "close"]:
+            self.issues[int(c[3])]["state"] = "CLOSED"
+            return ""
+        if c[1:3] == ["label", "create"]:
+            return ""
+        if m := re.fullmatch(r"repos/o/r/issues/(\d+)/comments", path):
+            if "--paginate" in c:
+                return "\n".join(json.dumps(x) for x in self.issues[int(m[1])]["comments"])
+            return json.dumps({"id": self.say(m[1], self.arg(c, "-f")[5:])})
+        if m := re.fullmatch(r"repos/o/r/issues/comments/(\d+)", path):
+            for i in self.issues.values():
+                for x in i["comments"]:
+                    if x[0] == int(m[1]):
+                        x[2] = self.arg(c, "-f")[5:]
+            return ""
+        if m := re.fullmatch(r"repos/o/r/issues/(\d+)/events", path):
+            return "\n".join(self.issues[int(m[1])]["events"])
+        if m := re.fullmatch(r"repos/o/r/issues/(\d+)/sub_issues", path):
+            self.subs.append((int(m[1]), self.arg(c, "-F")))
+            return ""
+        if m := re.fullmatch(r"repos/o/r/issues/(\d+)", path):
+            return f"id{m[1]}"
+        return super().__call__(cmd, cwd, env)
+
+    def marker(self, n):
+        return next(json.loads(x[2][len(flow.MARK):-4]) for x in self.issues[n]["comments"] if x[2].startswith(flow.MARK))
+
+    def blockers(self, n):
+        return [x[2] for x in self.issues[n]["comments"] if x[2].startswith("## Blocker")]
+
+
+SLICES = ("## Slices\n1. [T1] word count: words() counts words\n2. [T1] char count: chars() counts characters\n"
+          "3. [T{t3}] longest word: longest() returns the longest word\n")
+
+
+def parent_body(t3=1, extra=""):
+    return ("Add a stats module.\n<!-- factory:spec -->\n+++\nid = 10\ntier = 1\nscope = []\n+++\n## Goal\nstats\n"
+            + SLICES.format(t3=t3) + extra + "<!-- /factory:spec -->\n")
+
+
+class Slices(FlowTest):
+    def parent_wt(self, cfg='project = "demo"\n'):
+        self.setup_main(cfg)
+        return self.add_wt(10, phase="shape", sessions=[])
+
+    def sim(self, body=None, **kw):
+        return GhSim({10: {"title": "Stats", "body": body or parent_body(), "labels": [{"name": "tier:T1"}]}}, **kw)
+
+    def test_ParseSlices(self):
+        good, bad = flow.slice_list(parent_body())
+        self.assertEqual((good[1], bad), (("1", "char count", "chars() counts characters"), []))
+        self.assertEqual(flow.slice_list("## Slices\n1. [T1] a: b\nnot a slice\n")[1], ["not a slice"])
+        self.assertEqual(flow.slice_list("## Slices (multi-day work only)\n1. [T1] a: b\n"), ([], []))  # the exact heading only
+
+    def test_ApprovedSlicesAreFiledOnceAndTheFirstStarts(self):
+        wt = self.parent_wt()
+        gh = self.sim()
+        self.fx_in(self.main, gh, "advance")
+        self.assertEqual(len(gh.issues), 1)  # no Blocker answered yet: nothing filed
+        gh.say(10, "## Blocker\nApprove the 3 slices?")
+        gh.say(10, "ok")
+        code, out, err, launch = self.fx_in(self.main, gh, "advance")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([(n, i["title"], i["labels"]) for n, i in gh.issues.items() if n > 10],
+                         [(11, "Stats: word count", [{"name": "tier:T1"}]), (12, "Stats: char count", [{"name": "tier:T1"}]),
+                          (13, "Stats: longest word", [{"name": "tier:T1"}])])
+        self.assertEqual(gh.issues[11]["body"], "Parent: #10\nSlice 1 of 3\nDone when: words() counts words\n")
+        self.assertEqual(gh.issues[13]["body"], "Parent: #10\nSlice 3 of 3\nDepends on #12\n"
+                                                "Done when: longest() returns the longest word\n")
+        self.assertEqual(gh.subs, [(10, "sub_issue_id=id11"), (10, "sub_issue_id=id12"), (10, "sub_issue_id=id13")])
+        self.assertIn({"name": "factory:parent"}, gh.issues[10]["labels"])
+        self.assertEqual(gh.marker(10), {"slices": [11, 12, 13], "n": 3, "auto": 1, "told": []})
+        self.assertFalse(wt.exists())  # the parent's shape worktree is cleaned
+        self.assertEqual([c.args[1] for c in launch.call_args_list], ["/factory:shape 11"])  # slice 1, through the queue
+        self.assertIn("<!-- factory:progress -->\n- [ ] #11 Stats: word count\n- [ ] #12 Stats: char count\n",
+                      gh.issues[10]["body"])
+        self.assertIn("<!-- factory:spec -->", gh.issues[10]["body"])  # the rest of the body is kept
+        self.fx_in(self.main, gh, "advance")
+        self.assertEqual(len(gh.issues), 4)  # a rerun files nothing
+        code, _, err, _ = self.fx_in(self.main, gh, "shape", "10")
+        self.assertIn("#10 is a factory:parent issue\nNext: shape its slices: fx slices 10", err)
+
+    def test_T2SliceNeedsTheLabel(self):
+        self.parent_wt()
+        gh = self.sim(parent_body(t3=2))
+        gh.say(10, "## Blocker\nApprove?")
+        gh.say(10, "ok")
+        self.fx_in(self.main, gh, "advance")
+        self.assertEqual(len(gh.issues), 1)  # a reply isn't enough with a T2 slice
+        gh.issues[10]["labels"].append({"name": "slices-approved"})
+        gh.issues[10]["events"] = ["stranger"]
+        self.fx_in(self.main, gh, "advance")
+        self.assertEqual(len(gh.issues), 1)  # labelled by someone else
+        gh.issues[10]["events"].append("Owner")
+        self.fx_in(self.main, gh, "advance")
+        self.assertEqual(gh.issues[13]["labels"], [{"name": "tier:T2"}])
+
+    def test_NoSliceListIsRefused(self):  # never a parent with no slices (the next advance would close it)
+        self.parent_wt()
+        gh = self.sim("Just a small fix.\n")
+        code, _, err, _ = self.fx_in(self.main, gh, "slices", "10")
+        self.assertIn("#10 has no `## Slices` list\nNext: fx shape 10", err)
+        self.assertEqual((gh.issues[10]["labels"], gh.issues[10]["comments"]), ([{"name": "tier:T1"}], []))
+
+    def test_BadListAndCapGetOneBlocker(self):
+        for cfg, extra, want in (('project = "demo"\n', "4. word count\n", "bad slice line: 4. word count"),
+                                 ('project = "demo"\n[authority]\nmax_slices = 2\n', "", "3 slices > max_slices 2")):
+            with self.subTest(want=want):
+                self.tearDown()
+                self.setUp()
+                self.parent_wt(cfg)
+                gh = self.sim(parent_body(extra=extra))
+                gh.say(10, "## Blocker\nApprove?")
+                gh.say(10, "ok")
+                for _ in range(2):
+                    self.fx_in(self.main, gh, "advance")
+                self.assertEqual(len(gh.issues), 1)
+                self.assertEqual([b for b in gh.blockers(10) if want in b],
+                                 [f"## Blocker\n{want}. Fix `## Slices` (one line per slice: `1. [T1] <title>: <done when>`),"
+                                  " then reply."])
+                code, _, err, _ = self.fx_in(self.main, gh, "slices", "10")
+                self.assertIn(f"#10: {want}\nNext: fix ## Slices, then fx slices 10", err)
+
+    def chain_sim(self, auto=1, t2=1, t11pr=1):
+        """A filed parent: slice 1 merged (its PR computed tier:T<t11pr>), slices 2 and 3 open."""
+        self.setup_main()
+        mk = flow.MARK + json.dumps({"slices": [11, 12, 13], "n": 3, "auto": auto, "told": []}) + " -->"
+        gh = GhSim({10: {"title": "Stats", "body": "x", "labels": [{"name": "factory:parent"}]},
+                    11: {"title": "Stats: a", "body": "Parent: #10", "labels": [{"name": "tier:T1"}], "state": "CLOSED"},
+                    12: {"title": "Stats: b", "body": "Depends on #11", "labels": [{"name": f"tier:T{t2}"}]},
+                    13: {"title": "Stats: c", "body": "Depends on #12", "labels": [{"name": "tier:T1"}]}},
+                   prs=[pr(21, "f/11-a", "MERGED", labels=[f"tier:T{t11pr}"], repo="r")])
+        gh.say(10, "## Blocker\nApprove?")
+        gh.say(10, "ok")
+        gh.say(10, mk)
+        return gh
+
+    def queued(self):
+        return [(e["issue"], e.get("parent")) for e in self.queue()]
+
+    def advance_only(self, gh):  # one pass that queues but starts nothing
+        with mock.patch.object(flow, "start_queued"):
+            return self.fx_in(self.main, gh, "advance")
+
+    def test_ChainQueuesTheNextSlice(self):
+        gh = self.chain_sim()
+        self.advance_only(gh)
+        self.assertEqual(self.queued(), [("12", 10)])
+        self.assertEqual(gh.marker(10)["auto"], 2)
+        self.assertIn("- [x] #11 Stats: a\n- [ ] #12 Stats: b", gh.issues[10]["body"])
+        self.advance_only(gh)
+        self.assertEqual((self.queued(), gh.marker(10)["auto"]), ([("12", 10)], 2))  # already queued: once
+
+    def test_ChainStops(self):
+        cases = [  # (chain_sim args, the Blocker)
+            ({"t2": 3}, "slice 2 is T3: run its interview"),
+            ({"t11pr": 2}, "slice 1 computed T2"),
+            ({"auto": 3}, "continue? 3 slices ran unattended"),
+        ]
+        for kw, want in cases:
+            with self.subTest(want=want):
+                self.tearDown()
+                self.setUp()
+                gh = self.chain_sim(**kw)
+                for _ in range(2):
+                    self.advance_only(gh)
+                self.assertEqual(gh.blockers(10)[1:], [f"## Blocker\n{want}. fx advance stopped the slices of #10; reply to go on."])
+                self.assertEqual(self.queued(), [])
+                gh.say(10, "go on")
+                self.advance_only(gh)
+                self.assertEqual(self.queued(), [] if kw.get("t2") == 3 else [("12", 10)])  # T3 waits for its interview
+                if kw.get("auto"):
+                    self.assertEqual(gh.marker(10)["auto"], 1)  # the reply reset the count
+
+    def test_UnansweredBlockerHoldsTheChain(self):
+        gh = self.chain_sim()
+        gh.say(10, "## Blocker\nslice 1's PR touched the deploy config: is that right?", who="claude[bot]")
+        self.advance_only(gh)
+        self.assertEqual(self.queued(), [])
+
+    def test_ForgedMarkerIgnored(self):  # only the owner's marker counts
+        gh = self.chain_sim()
+        for x in gh.issues[10]["comments"]:
+            x[1] = "stranger" if x[2].startswith(flow.MARK) else x[1]
+        self.advance_only(gh)
+        self.assertEqual(self.queued(), [])
+
+    def test_LastSliceClosesTheParent(self):
+        gh = self.chain_sim()
+        gh.issues[12]["state"] = gh.issues[13]["state"] = "CLOSED"  # merged, or closed by the owner: done
+        self.fx_in(self.main, gh, "advance")
+        self.assertEqual(gh.issues[10]["state"], "CLOSED")
+        self.assertEqual(gh.issues[10]["comments"][-1][2],
+                         "## Slices done\n- [x] #11 Stats: a\n- [x] #12 Stats: b\n- [x] #13 Stats: c")
+
+    def test_ClosedParentDropsQueuedSlices(self):
+        gh = self.chain_sim()
+        gh.issues[10]["state"] = "CLOSED"
+        flow.save_queue({"root": self.main}, [{"issue": "12", "phase": "shape", "reason": "x", "queued_at": "t",
+                                               "force": False, "parent": 10}])
+        _, _, _, launch = self.fx_in(self.main, gh, "advance")
+        launch.assert_not_called()
+        self.assertEqual(self.queue(), [])
