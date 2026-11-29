@@ -542,6 +542,13 @@ class Flows(FactoryTest):
         self.assertIn("- `fx clean 8`", out)
         self.assertNotIn("`fx clean 7`", out)
 
+    def test_CleanReturnsToTheStartFolder(self):  # fx watch in a workspace root keeps seeing every repo
+        main, wt, ctx = self.worktree()
+        with contextlib.chdir(self.tmp):
+            fx.clean(ctx, "7", None)
+            self.assertEqual(Path.cwd(), self.tmp)
+        self.assertFalse(wt.exists())
+
     def test_VerifyPrintsTotal(self):
         _, wt, _ = self.worktree()
         with contextlib.chdir(wt):

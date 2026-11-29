@@ -188,7 +188,7 @@ flag = "none: <reason>"     # T2/T3: a feature flag name, or none with a reason
 - Each acceptance check names a runnable command in backticks.
 
 ## Slices
-A spec too big for one PR lists its slices under exactly `## Slices`, one line each: `1. [T1] <title>: <done when>`.
+A spec too big for one PR lists its slices under exactly `## Slices`, one line each: `1. [T1] <title>: <done when>` (the title ends at the first `: `).
 Shape stops there with a Blocker asking you to approve them.
 - **Approval:** your (or the approver's) reply after that Blocker when every slice is T0/T1; with any T2 or T3 slice,
   the `slices-approved` label, added by you or the approver (checked in the issue's events).

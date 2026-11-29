@@ -85,7 +85,7 @@ def spec_file(root, cfg, n):  # the spec under specs_dir whose frontmatter id ==
             continue
 
 def open_pr(w):
-    prs = gh_json("pr", "list", "-R", w["repo"], "--head", w["branch"], "--state", "open", "--json", "number,url")
+    prs = gh_json("pr", "list", "-R", w["repo"], "--head", w["branch"], "--state", "open", "--json", "number,url,labels")
     return (prs or [None])[0]
 
 def launch(w, prompt, phase):  # returns at once: a background session, the user's own model and settings (D23)
@@ -253,7 +253,7 @@ def cmd_ship(a):
         title = None if pr else gh_json("issue", "view", n, *repo, "--json", "title")["title"]
         url = pr["url"] if pr else run(["gh", "pr", "create", *repo, "--head", w["branch"], "--title", title, *bf,
                                         "--label", f"tier:T{t}"], w["root"]).splitlines()[-1]
-        if w["state"].get("repair"):  # D30: a repaired conflict rejoins the merge queue
+        if flow.CONFLICT in {lb["name"] for lb in (pr or {}).get("labels") or []}:  # D30: resolved (a repair or fx build): rejoin the queue
             run(["gh", "pr", "edit", url, *repo, "--remove-label", flow.CONFLICT], w["root"])
     except Refused:
         fl.save_state(w, ship=f"failed:{stage}")
@@ -289,7 +289,7 @@ def clean(w, n, url):  # archive the notes and packet, stop the sessions, remove
     for f in (fl.notes_path(w), w["work"] / "packet.md"):
         if f.is_file():
             shutil.copy2(f, arch / f.name)
-    main = main_root(w["root"])
+    main, here = main_root(w["root"]), Path.cwd()
     os.chdir(main)  # Windows can't delete the folder fx runs in
     claude, ids = shutil.which("claude") or "claude", set(w["state"].get("sessions", []))
     for s in sorted(ids):  # idle background sessions; one already gone is fine
@@ -301,6 +301,8 @@ def clean(w, n, url):  # archive the notes and packet, stop the sessions, remove
         time.sleep(0.5)
     run(["git", "worktree", "remove", w["root"]], main)  # refuses when the worktree has changes
     run(["git", "branch", "-D", w["branch"]], main)  # only because GitHub says the PR is merged
+    if here.is_dir():  # back where we were (fx watch in a workspace root keeps seeing every repo)
+        os.chdir(here)
     print(f"Cleaned #{n}: archived to {arch}; removed {w['root']} and branch {w['branch']}.")
 
 def entry(c, k=None):  # one repo: {key, cfg, repo, root, wts: {issue: {path, state}}, prs}

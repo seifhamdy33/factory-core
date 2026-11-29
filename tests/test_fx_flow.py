@@ -182,10 +182,13 @@ class Waiting(FlowTest):
                               ((1, []), (2, []), (3, ["factory:conflict"]), (4, ["factory:conflict"]), (5, ["factory:conflict"]),
                                (6, ["factory:conflict"]), (7, []), (8, []))],
                        {"4": self.wt("4", branch="f/4-x", rebuilds={"abc": 1}), "5": self.wt("5", branch="f/5-x", conflict_dirty="/w/5"),
-                        "6": self.wt("6", branch="f/6-x", rebuilds={})})
+                        "6": self.wt("6", branch="f/6-x", rebuilds={"old": 1})})  # a repair on an older base
         r |= {"red": {u(2): ["test", "factory/integrity"]}, "queue_pos": {u(1): 1, u(2): 2, u(7): 3},
-              "queued": [{"issue": "9", "reason": "waits for #1 (overlap: a.py)"}], "merge_state": {u(7): "BEHIND"}}
-        self.assertEqual(fx.waiting([r]), [
+              "queued": [{"issue": "9", "reason": "waits for #1 (overlap: a.py)"}], "merge_state": {u(7): "BEHIND"}, "root": "/w"}
+        base = mock.patch.object(flow.fl, "git", return_value="abc")  # origin/HEAD
+        with mock.patch.object(fx, "main_root", return_value="/w"), base:
+            lines = fx.waiting([r])
+        self.assertEqual(lines, [
             f"merge queue: {u(1)} (position 1)",
             "CI red: fx build 2 (test, factory/integrity)",  # C2: red checks are a Blocker, not review/merge
             "conflict: fx build 3",  # no local worktree (GitHub, another machine): the Blocker is the owner's
@@ -196,14 +199,16 @@ class Waiting(FlowTest):
             f"review/merge: {u(8)}",  # not in the queue data (e.g. a test entry): as before
             "queued: #9 (waits for #1 (overlap: a.py))"])
         r["cfg"]["authority"]["update_branches"] = False  # the kill switch: fx says what the merger won't do
-        self.assertIn(f"behind: update the branch: {u(7)}", fx.waiting([r]))
+        with mock.patch.object(fx, "main_root", return_value="/w"), mock.patch.object(flow.fl, "git", return_value="abc"):
+            self.assertIn(f"behind: update the branch: {u(7)}", fx.waiting([r]))
 
     def test_EnrichReadsChecksAndOrder(self):  # one `gh pr list` for checks and merge state; issue bodies for the order
         self.setup_main()
         rollup = [{"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "FAILURE"},
                   {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"},
                   {"__typename": "StatusContext", "context": "factory/integrity", "state": "ERROR"},
-                  {"__typename": "CheckRun", "name": "slow", "status": "IN_PROGRESS", "conclusion": ""}]
+                  {"__typename": "CheckRun", "name": "slow", "status": "IN_PROGRESS", "conclusion": ""},
+                  {"__typename": "CheckRun", "name": "e2e", "status": "COMPLETED", "conclusion": "CANCELLED"}]  # the merger's red too
         opn = [{"number": 20, "url": "u20", "headRefName": "f/5-a", "body": "Closes #5", "isDraft": False,
                 "mergeStateStatus": "BLOCKED", "statusCheckRollup": rollup},
                {"number": 21, "url": "u21", "headRefName": "f/6-b", "body": "Closes #6", "isDraft": False,
@@ -215,7 +220,7 @@ class Waiting(FlowTest):
         with mock.patch.object(fx, "run", fake), contextlib.chdir(self.main):
             r = fx.collect(more=True)[0]
         self.assertEqual(r["queue_pos"], {"u21": 1, "u20": 2})  # #5 depends on #6: its PR goes after #6's
-        self.assertEqual(r["red"], {"u20": ["test", "factory/integrity"], "u21": []})
+        self.assertEqual(r["red"], {"u20": ["test", "factory/integrity", "e2e"], "u21": []})
         self.assertEqual(r["merge_state"], {"u20": "BLOCKED", "u21": "BEHIND"})
 
     def test_CycleReportedOncePerPass(self):  # bare fx: the advance pass reports it; the status table doesn't repeat it
@@ -256,8 +261,8 @@ class Waiting(FlowTest):
 class Repair(FlowTest):
     U = "https://github.com/o/r/pull/12"
 
-    def setup_pr(self, labels=("factory:conflict",), rollup=()):
-        main = self.setup_main()
+    def setup_pr(self, labels=("factory:conflict",), rollup=(), **kw):
+        main = self.setup_main(**kw)
         wt = self.add_wt(7, changes={"src/app.py": "x = 7\n"}, pr=self.U, ship="ok")
         write(wt / ".factory" / "work" / "7" / "packet.md", tfx.PACKET)
         git(wt, "update-ref", "refs/remotes/origin/f/7-thing", "HEAD")  # pushed
@@ -336,6 +341,30 @@ class Repair(FlowTest):
         _, out, _, _ = self.fx_in(main, self.fake, "status")
         self.assertIn("- conflict: fx build 7", out)
 
+    def test_NoSecondRepairBeforeTheFirstShips(self):  # max_rebuilds 3: the label stays on until the repair's ship
+        main, wt = self.setup_pr(cfg='project = "demo"\n[authority]\nmax_rebuilds = 3\n')
+        base = self.move_base("src/app.py", "x = 99\n")
+        self.fx_in(main, self.fake, "advance")[3].assert_called_once()
+        write(wt / "src" / "app.py", "x = 7\n")
+        git(wt, "commit", "-qam", "resolved")  # the session committed; it still runs verify, not shipped yet
+        code, out, err, launch = self.fx_in(main, self.fake, "advance")
+        self.assertEqual(code, 0, err)
+        launch.assert_not_called()
+        self.assertEqual(self.state(wt)["rebuilds"], {base: 1})
+        self.assertIn("repaired 0", out)
+
+    def test_ShipByHandDropsTheLabel(self):  # the owner's `fx build` + `fx ship` (no repair, e.g. max_rebuilds 0)
+        for labels in (("factory:conflict",), ()):
+            with self.subTest(labels=labels):
+                self.tearDown()
+                self.setUp()
+                main, wt = self.setup_pr(labels=labels)
+                with mock.patch.object(flow, "advance"):
+                    code, _, err, _ = self.fx_in(wt, self.fake, "ship", "7", verify=self.OK)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.fake.has("gh", "pr", "edit", self.U, "-R", "o/r", "--remove-label", "factory:conflict"),
+                                 bool(labels))
+
     def test_DirtyTreeIsNotMerged(self):
         main, wt = self.setup_pr()
         self.move_base("README.md", "# moved\n")
@@ -358,10 +387,10 @@ class Repair(FlowTest):
         self.assertEqual(code, 0, err)
         self.assertIn("(conflicted files: none; failing checks: test)", launch.call_args.args[1])
         self.assertEqual(fl.git(wt, "rev-parse", "HEAD"), fl.git(tmp, "rev-parse", "HEAD"))  # took the merger's update
-        self.assertIs(self.state(wt)["repair"], False)  # no label to remove at ship
+        self.assertIs(self.state(wt)["repair"], True)  # until its ship
         launch.reset_mock()
         git(main, "update-ref", "refs/remotes/origin/f/7-thing", fl.git(wt, "rev-parse", "HEAD"))  # red, nobody else pushed: C2 only
-        fl.save_state(fl.repo_ctx(wt), rebuilds={})
+        fl.save_state(fl.repo_ctx(wt), rebuilds={}, repair=False)
         self.fx_in(main, self.fake, "advance")
         launch.assert_not_called()
 
@@ -372,7 +401,7 @@ class GhSim(FakeRun):
 
     def __init__(self, issues, prs=(), gh=None):
         super().__init__(gh)
-        self.issues, self.prs, self.subs, self.next_id = issues, list(prs), [], 100
+        self.issues, self.prs, self.subs, self.next_id, self.fail_link = issues, list(prs), [], 100, 0
         for i in issues.values():
             for k, v in (("state", "OPEN"), ("labels", []), ("comments", []), ("events", [])):
                 i.setdefault(k, v)
@@ -418,8 +447,9 @@ class GhSim(FakeRun):
             return json.dumps([{"number": n, "body": i["body"]} for n, i in self.issues.items()
                                if i["state"] == "OPEN" and m[1] in {x["name"] for x in i["labels"]}])
         if m := re.fullmatch(r"repos/o/r/issues/(\d+)/comments", path):
-            if "--paginate" in c:
-                return "\n".join(json.dumps(x) for x in self.issues[int(m[1])]["comments"])
+            if "--paginate" in c:  # parent_state's rows, or raw bodies (`--jq .[].body`)
+                rows = self.issues[int(m[1])]["comments"]
+                return "\n".join(x[2] if self.arg(c, "--jq") == ".[].body" else json.dumps(x) for x in rows)
             return json.dumps({"id": self.say(m[1], self.arg(c, "-f")[5:])})
         if m := re.fullmatch(r"repos/o/r/issues/comments/(\d+)", path):
             for i in self.issues.values():
@@ -430,6 +460,9 @@ class GhSim(FakeRun):
         if m := re.fullmatch(r"repos/o/r/issues/(\d+)/events", path):
             return "\n".join(self.issues[int(m[1])]["events"])
         if m := re.fullmatch(r"repos/o/r/issues/(\d+)/sub_issues", path):
+            if self.fail_link:
+                self.fail_link -= 1
+                raise fx.Refused("gh: HTTP 502")
             self.subs.append((int(m[1]), self.arg(c, "-F")))
             return ""
         if (m := re.fullmatch(r"repos/o/r/issues/(\d+)/labels", path)) and "-f" in c:
@@ -540,6 +573,29 @@ class Slices(FlowTest):
         self.assertEqual(gh.marker(10)["slices"], [11, 12, 13])
         self.assertEqual(gh.issues[12]["body"], "Parent: #10\nSlice 2 of 3\nDepends on #11\nDone when: chars() counts characters\n")
         self.assertEqual(self.queued(), [("12", 10)])
+
+    def test_FailedLinkNeverFilesTwice(self):  # the marker records a slice before its sub-issue link
+        self.parent_wt()
+        gh = self.sim()
+        gh.fail_link = 1
+        code, _, err, _ = self.fx_in(self.main, gh, "slices", "10")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(gh.marker(10)["slices"], [11])
+        with mock.patch.object(flow, "start_queued"):
+            code, _, err, _ = self.fx_in(self.main, gh, "slices", "10")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((sorted(gh.issues), gh.marker(10)["slices"]), ([10, 11, 12, 13], [11, 12, 13]))
+
+    def test_ApprovedBadListGetsOneBlocker(self):  # the label holds, so every pass retries the filing
+        self.parent_wt()
+        gh = self.sim(parent_body(t3=2, extra="4. word count\n"))
+        gh.issues[10]["labels"].append({"name": "slices-approved"})
+        gh.issues[10]["events"] = ["Owner"]
+        for _ in range(3):
+            self.fx_in(self.main, gh, "advance")
+        self.assertEqual((len(gh.issues), [b for b in gh.blockers(10) if "bad slice line" in b]),
+                         (1, ["## Blocker\nbad slice line: 4. word count. Fix `## Slices` (one line per slice:"
+                             " `1. [T1] <title>: <done when>`), then reply."]))
 
     def test_EditedListFilesNothingNew(self):  # after filing, the marker wins; extra lines are reported
         self.parent_wt()

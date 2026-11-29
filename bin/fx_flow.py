@@ -12,7 +12,7 @@ class _Fx:  # bin/fx's live globals (fx sets `g`), so a test's mock.patch.object
         return self.g[k]
 
 fx = _Fx()
-DONE, RED = {"finished", "stopped", "exited", "done", "completed"}, {"FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE"}
+DONE, RED = {"finished", "stopped", "exited", "done", "completed"}, {"FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "CANCELLED", "ACTION_REQUIRED", "STALE"}  # as the merger
 CONFLICT = "factory:conflict"
 
 def queue_file(r):
@@ -127,7 +127,7 @@ def repair(r, acts):
     for i, w in r["wts"].items():
         p, st, path = next((p for p in r["prs"] if p["state"] == "OPEN" and p["url"] == w["state"].get("pr")), None), w["state"], Path(w["path"])
         conflict, red = p and CONFLICT in {lb["name"] for lb in p["labels"]}, p and r.get("red", {}).get(p["url"])
-        if not (conflict or red) or os.environ.get("FACTORY_NEXT"):
+        if not (conflict or red) or os.environ.get("FACTORY_NEXT") or st.get("repair"):  # repair: its last session hasn't shipped
             continue
         if not fetched:
             fetched = fx.run(["git", "fetch", "origin"], main) is not None
@@ -148,7 +148,7 @@ def repair(r, acts):
         if updated:
             fl.git(path, "merge", "--ff-only", f"origin/{b}")
         clean = fl.git(path, "merge", "--no-edit", "origin/HEAD") is not None
-        fl.save_state(ctx, rebuilds=rb | {base: rb.get(base, 0) + 1}, conflict_dirty=None, repair=conflict)
+        fl.save_state(ctx, rebuilds=rb | {base: rb.get(base, 0) + 1}, conflict_dirty=None, repair=True)
         acts["repaired"] += 1
         if clean and not red:
             try:
@@ -202,8 +202,9 @@ def file_slices(r, p, iss, text):
     if not good and not bad:  # never a parent with no slices: the next advance would close it
         fx.refuse(f"#{p} has no `## Slices` list", f"fx shape {p}")
     if why := f"bad slice line: {bad[0]}" if bad else f"{len(good)} slices > max_slices {au['max_slices']}" if len(good) > au["max_slices"] else None:
-        fx.run(["gh", "issue", "comment", p, "-R", r["repo"], "--body",
-                f"## Blocker\n{why}. Fix `## Slices` (one line per slice: `1. [T1] <title>: <done when>`), then reply."])
+        msg = f"## Blocker\n{why}. Fix `## Slices` (one line per slice: `1. [T1] <title>: <done when>`), then reply."
+        if msg not in fx.run(["gh", "api", "--paginate", f"repos/{r['repo']}/issues/{p}/comments", "--jq", ".[].body"]):  # once, not every pass
+            fx.run(["gh", "issue", "comment", p, "-R", r["repo"], "--body", msg])
         fx.refuse(f"#{p}: {why}", f"fix ## Slices, then fx slices {p}")
     cid, m, _, _ = parent_state(r, p)
     m = m or {"slices": [], "n": len(good), "auto": 0, "told": []}
@@ -213,11 +214,10 @@ def file_slices(r, p, iss, text):
     for k, (t, title, done) in list(enumerate(good[:m["n"]], 1))[len(m["slices"]):]:
         body = f"Parent: #{p}\nSlice {k} of {m['n']}\n" + (f"Depends on #{m['slices'][-1]}\n" if m["slices"] else "") + f"Done when: {done}\n"
         url = fx.run(["gh", "issue", "create", "-R", r["repo"], "--title", f"{iss['title']}: {title}", "--label", f"tier:T{t}", "--body", body])
-        s = int(url.strip().rsplit("/", 1)[1])
+        m["slices"].append(s := int(url.strip().rsplit("/", 1)[1]))
+        cid = save_marker(r, p, cid, m)  # recorded before the link, so a failed link never files it twice
         sid = fx.run(["gh", "api", f"repos/{r['repo']}/issues/{s}", "--jq", ".id"])
         fx.run(["gh", "api", f"repos/{r['repo']}/issues/{p}/sub_issues", "-X", "POST", "-F", f"sub_issue_id={sid}"])
-        m["slices"].append(s)
-        cid = save_marker(r, p, cid, m)
     print(f"fx slices: #{p} has slices {', '.join(f'#{s}' for s in m['slices'])}" + (
         f"; {len(good) - m['n']} more listed, not filed (the marker wins)" if len(good) > m["n"] else ""))
     if w := r["wts"].pop(str(p), None):  # the parent's shape session and worktree are done
@@ -262,8 +262,7 @@ def chain(r):  # each open factory:parent: its progress, a close when done, else
         (k, nxt), n = todo[0], str(todo[0][1]["number"])
         if asked and not answered or n in r["wts"] or any(str(e["issue"]) == n for e in q):
             continue
-        if answered and "cap" in m["told"]:  # the owner replied to `continue?`
-            m["auto"], m["told"] = 0, [x for x in m["told"] if x != "cap"]
+        m["auto"], m["told"] = (0, [x for x in m["told"] if x != "cap"]) if answered and "cap" in m["told"] else (m["auto"], m["told"])
         rose = [f"slice {j} computed T{t}" for j, s in enumerate(ss, 1)
                 if (x := merged.get(str(s["number"]))) and (t := fx.label_tier(x["labels"], 0)) > fx.label_tier(s["labels"], 0)]
         stop = (f"slice {k} is T3: run its interview" if fx.label_tier(nxt["labels"], 1) >= 3 else next((x for x in rose if x not in m["told"]), None)
@@ -332,7 +331,8 @@ def pr_line(r, p, st, ref):
     if dirty := st.get("conflict_dirty"):  # a repair (conflict, or red after a base update) waits for a clean tree
         return f"conflict: commit or stash in {dirty}"
     if CONFLICT in labels:  # no local worktree (GitHub, another machine) or out of rebuilds: the Blocker is the owner's
-        spent = not st or max([0, *(st.get("rebuilds") or {}).values()]) >= r["cfg"]["authority"]["max_rebuilds"]
+        base = fl.git(fx.main_root(r["root"]), "rev-parse", "origin/HEAD")  # per base, as repair counts
+        spent = not st or (st.get("rebuilds") or {}).get(base, 0) >= r["cfg"]["authority"]["max_rebuilds"]
         return f"conflict: fx build {ref}" if spent else f"conflict: fx advance repairs {ref}"
     if red := r.get("red", {}).get(url):
         return f"CI red: fx build {ref} ({', '.join(map(str, red))})"
