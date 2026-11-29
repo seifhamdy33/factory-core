@@ -79,7 +79,7 @@ def why_wait(r, n, k=None):
 def start(ctx, n, force):
     """fx shape's gate: -> True to launch now; else queue n (queue.json) and print why. --force skips both checks."""
     r = fx.entry(ctx)
-    if force or not (why := why_wait(r, n)):
+    if force or str(n) in r["wts"] or not (why := why_wait(r, n)):  # a rerun on its own worktree resumes it
         return True
     q = load_queue(r)
     if not (e := next((x for x in q if str(x["issue"]) == str(n)), None)):  # queued again: keeps its place
@@ -157,7 +157,7 @@ def repair(r, acts):
                 print(f"fx advance: shipping the merge of {fx.ref_of(r, i)} failed: {e}", file=sys.stderr)
             continue
         files = ", ".join((fl.git(path, "diff", "--name-only", "--diff-filter=U") or "").split()) or "none"
-        fl.save_state(ctx, phase="build", stop={})  # H4 caps the repair session
+        fl.save_state(ctx, phase="build", stop={"blocker_consumed": (st.get("stop") or {}).get("blocker_consumed")})  # as fx build
         fx.launch(fl.repo_ctx(path), f"Resolve the merge with `{fl.git(main, 'rev-parse', '--abbrev-ref', 'origin/HEAD')}` (conflicted"
                   f" files: {files}; failing checks: {', '.join(map(str, red or [])) or 'none'}). Keep the spec and the locked"
                   " acceptance tests unchanged. Then run `fx ship`.", "build")
@@ -165,8 +165,9 @@ def repair(r, acts):
 
 SLICE, MARK = re.compile(r"^\d+\. \[T([0-3])\] (.+?): (.+)$"), "<!-- factory-slices: "
 
-def slice_list(text):  # the spec's `## Slices` (that exact heading) -> ([(tier, title, done when)], bad lines)
-    rows = [ln.strip() for ln in (fl.load_spec(text=text or "")[2].get("Slices") or "").splitlines() if ln.strip()]
+def slice_list(text):  # the spec's `## Slices` (that exact heading) -> ([(tier, title, done when)], bad lines); no TOML parse,
+    parts = re.split(r"^## +(.+?)\s*$", fl.extract_block(t := (text or "").replace("\r\n", "\n")) or t, flags=re.M)  # so a half-written header can't fail a pass
+    rows = [ln.strip() for ln in dict(zip(parts[1::2], parts[2::2])).get("Slices", "").splitlines() if ln.strip()]
     return [m.groups() for ln in rows if (m := SLICE.match(ln))], [ln for ln in rows if not SLICE.match(ln)]
 
 def owners(r):
@@ -183,9 +184,6 @@ def parent_state(r, p):
     asks = [i for i, c in enumerate(cs) if i > at and c[2].lstrip().startswith("## Block") and (c[1].lower() in who or c[1].endswith("[bot]"))]
     return cid, m, bool(asks), bool(asks) and any(c[1].lower() in who and not c[2].lstrip().startswith(("## Block", MARK))
                                                   for c in cs[asks[-1] + 1:])
-
-def blocker(r, n, text):
-    fx.run(["gh", "issue", "comment", n, "-R", r["repo"], "--body", f"## Blocker\n{text}"])
 
 def save_marker(r, p, cid, m):  # the parent's state, in one comment edited in place: any machine can advance it
     body = f"{MARK}{json.dumps(m)} -->"
@@ -204,7 +202,8 @@ def file_slices(r, p, iss, text):
     if not good and not bad:  # never a parent with no slices: the next advance would close it
         fx.refuse(f"#{p} has no `## Slices` list", f"fx shape {p}")
     if why := f"bad slice line: {bad[0]}" if bad else f"{len(good)} slices > max_slices {au['max_slices']}" if len(good) > au["max_slices"] else None:
-        blocker(r, p, f"{why}. Fix `## Slices` (one line per slice: `1. [T1] <title>: <done when>`), then reply.")
+        fx.run(["gh", "issue", "comment", p, "-R", r["repo"], "--body",
+                f"## Blocker\n{why}. Fix `## Slices` (one line per slice: `1. [T1] <title>: <done when>`), then reply."])
         fx.refuse(f"#{p}: {why}", f"fix ## Slices, then fx slices {p}")
     cid, m, _, _ = parent_state(r, p)
     m = m or {"slices": [], "n": len(good), "auto": 0, "told": []}
@@ -230,12 +229,14 @@ def file_slices(r, p, iss, text):
 def approvals(r):  # a shape worktree whose spec lists slices: file them once approved after its Blocker (D28, D30)
     for i, w in list(r["wts"].items()):
         iss = w["state"].get("phase") == "shape" and fx.gh_json("issue", "view", i, "-R", r["repo"], "--json", "title,body,labels")
-        if not iss or not any(slice_list(text := spec_text(r, i, iss))) or "factory:parent" in (lbs := {x["name"] for x in iss["labels"]}):
+        if not iss or not any(slice_list(text := spec_text(r, i, iss))):
             continue
-        answered = parent_state(r, i)[3]
+        _, m, _, answered = parent_state(r, i)
+        if m and len(m["slices"]) >= m["n"]:  # all filed (a failed cleanup left the worktree); part filed: approved, resume
+            continue
         by = fx.run(["gh", "api", "--paginate", f"repos/{r['repo']}/issues/{i}/events", "--jq", '.[] | select(.event == "labeled"'
                      ' and .label.name == "slices-approved") | .actor.login']).lower().split()
-        if ("slices-approved" in lbs and set(by) & owners(r)) or (answered and all(int(t) < 2 for t, _, _ in slice_list(text)[0])):
+        if m or ("slices-approved" in {x["name"] for x in iss["labels"]} and set(by) & owners(r)) or (answered and all(int(t) < 2 for t, _, _ in slice_list(text)[0])):
             try:
                 file_slices(r, i, iss, text)
             except fx.Refused as e:  # a bad list: its Blocker is on the issue
@@ -247,7 +248,7 @@ def chain(r):  # each open factory:parent: its progress, a close when done, else
     for par in [x for x in fx.gh_json("api", f"repos/{r['repo']}/issues?labels=factory:parent&state=open&per_page=100") or [] if "pull_request" not in x]:
         p, body = par["number"], (par["body"] or "").replace("\r\n", "\n")
         cid, m, asked, answered = parent_state(r, p)
-        if not m:
+        if not m or len(m["slices"]) < m["n"]:  # filing stopped part way: approvals resumes it
             continue
         ss = [fx.gh_json("issue", "view", s, "-R", r["repo"], "--json", "number,title,state,labels,body") for s in m["slices"]]
         lines = "\n".join(f"- [{' ' if s['state'] == 'OPEN' else 'x'}] #{s['number']} {s['title']}" for s in ss)
@@ -269,7 +270,7 @@ def chain(r):  # each open factory:parent: its progress, a close when done, else
                 or (f"continue? {m['auto']} slices ran unattended" if m["auto"] >= au["max_auto_slices"] else None))
         if stop:
             if (key := "cap" if stop.startswith("continue") else stop) not in m["told"]:
-                blocker(r, p, f"{stop}. fx advance stopped the slices of #{p}; reply to go on.")
+                fx.run(["gh", "issue", "comment", p, "-R", r["repo"], "--body", f"## Blocker\n{stop}. fx advance stopped the slices of #{p}; reply to go on."])
                 m["told"].append(key)
                 save_marker(r, p, cid, m)
             continue

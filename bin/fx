@@ -196,7 +196,8 @@ def cmd_build(a):
     else:
         spec_path = f"{rel}/intent.md"
         (wt / spec_path).write_text(f"# {iss['title']}\n\n{(iss['body'] or '').strip()}\n", "utf-8")
-    fl.save_state(w, phase="build", tier=t, spec_path=spec_path, stop={})  # H4: a new launch starts its stop count at 0
+    # H4: a new launch starts its stop count at 0; a spent Blocker stays spent (the notes still hold it)
+    fl.save_state(w, phase="build", tier=t, spec_path=spec_path, stop={"blocker_consumed": (w["state"].get("stop") or {}).get("blocker_consumed")})
     notes = p.relative_to(wt).as_posix() if (p := fl.notes_path(w)).is_relative_to(wt) else str(p)  # a user path may sit outside
     bg = os.environ.get("FACTORY_NEXT") and "in the foreground, subagents too (Bash timeout up to 600000): the run ends at its first wait"
     return launch(w, f"Implement the spec in {spec_path}, unattended: nobody is watching. Keep {notes} current. Run"
@@ -372,7 +373,10 @@ def drift():  # SP1: the installed plugin is a cache copy, so core edits need `c
 
 def cmd_status(a):
     if a.cmd is None:  # bare fx only: one advance pass (it cleans merged worktrees with a clean tree; dirty ones stay listed)
-        flow.advance()
+        try:
+            flow.advance()
+        except Exception as e:  # noqa: BLE001 (the status table still prints)
+            print(f"fx: fx advance failed: {type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}", file=sys.stderr)
     repos = collect(more=True)
     print(table(repos) + "\n\nWaiting on you:" + ("".join(f"\n- {x}" for x in waiting(repos)) or " nothing"))
     if d := drift():

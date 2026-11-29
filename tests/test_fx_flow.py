@@ -74,6 +74,10 @@ class Queue(FlowTest):
         with self.claude(agents(("s3", "busy"), ("s4b", "busy"))):
             self.fx_in(self.main, fake, "shape", "7")  # queued again: one entry, its place kept
         self.assertEqual([(e["issue"], e["queued_at"]) for e in self.queue()], [("7", first)])
+        with self.claude(agents(("s3", "busy"), ("s4b", "busy"))):  # a rerun on its own worktree (a Blocker answered)
+            _, out, _, _ = self.fx_in(self.main, FakeRun({"gh issue view": issue(3)}), "shape", "3")
+        self.assertNotIn("queued:", out)
+        self.assertEqual([e["issue"] for e in self.queue()], ["7"])
         with self.claude(agents(("s3", "busy"), ("s4b", "busy"))):
             code, _, err, launch = self.fx_in(self.main, fake, "shape", "--force", "7")
         self.assertEqual(code, 0, err)
@@ -236,8 +240,12 @@ class Waiting(FlowTest):
         self.assertEqual(adv.call_args.args, (wt,))
         with mock.patch.object(flow, "advance", side_effect=RuntimeError("gh down")):
             code, _, err, _ = self.fx_in(wt, fake, "ship", "7", verify=self.OK)
-        self.assertEqual(code, 0)  # the ship itself succeeded
-        self.assertIn("fx ship: fx advance failed afterwards: RuntimeError: gh down", err)
+            self.assertEqual(code, 0)  # the ship itself succeeded
+            self.assertIn("fx ship: fx advance failed afterwards: RuntimeError: gh down", err)
+            code, out, err, _ = self.fx_in(main, fake)
+        self.assertEqual(code, 0, err)  # bare fx still shows the status
+        self.assertIn("fx: fx advance failed: RuntimeError: gh down", err)
+        self.assertIn("Waiting on you:", out)
 
 
 class Repair(FlowTest):
@@ -305,6 +313,7 @@ class Repair(FlowTest):
 
     def test_ConflictLaunchesOneRepairThenTheCapHolds(self):
         main, wt = self.setup_pr()
+        fl.save_state(fl.repo_ctx(wt), stop={"total": 5, "blocker_consumed": "h1"})  # the earlier build's
         base = self.move_base("src/app.py", "x = 99\n")
         code, out, err, launch = self.fx_in(main, self.fake, "advance")
         self.assertEqual(code, 0, err)
@@ -315,7 +324,7 @@ class Repair(FlowTest):
         for ch in '<>|&%"':
             self.assertNotIn(ch, prompt)  # claude is a .CMD on Windows
         st = self.state(wt)
-        self.assertEqual((st["rebuilds"], st["phase"], st["stop"], st["repair"]), ({base: 1}, "build", {}, True))
+        self.assertEqual((st["rebuilds"], st["phase"], st["stop"], st["repair"]), ({base: 1}, "build", {"blocker_consumed": "h1"}, True))
         code, _, _, launch = self.fx_in(main, self.fake, "advance")  # same base, max_rebuilds = 1: the Blocker stays
         launch.assert_not_called()
         self.assertEqual(self.state(wt)["rebuilds"], {base: 1})
@@ -457,6 +466,8 @@ class Slices(FlowTest):
         self.assertEqual((good[1], bad), (("1", "char count", "chars() counts characters"), []))
         self.assertEqual(flow.slice_list("## Slices\n1. [T1] a: b\nnot a slice\n")[1], ["not a slice"])
         self.assertEqual(flow.slice_list("## Slices (multi-day work only)\n1. [T1] a: b\n"), ([], []))  # the exact heading only
+        half = "+++\nid = 10\ntier =\n+++\n## Slices\n1. [T1] a: b\n"  # a header shape is still writing: no TOML error
+        self.assertEqual(flow.slice_list(half), ([("1", "a", "b")], []))
 
     def test_ApprovedSlicesAreFiledOnceAndTheFirstStarts(self):
         wt = self.parent_wt()
@@ -507,6 +518,23 @@ class Slices(FlowTest):
         code, _, err, _ = self.fx_in(self.main, gh, "slices", "10")
         self.assertIn("#10 has no `## Slices` list\nNext: fx shape 10", err)
         self.assertEqual((gh.issues[10]["labels"], gh.issues[10]["comments"]), ([{"name": "tier:T1"}], []))
+
+    def test_FilingStoppedPartWayResumes(self):  # gh failed after slice 1: never close the parent with slices unfiled
+        self.parent_wt()
+        gh = self.sim()
+        gh.issues[10]["labels"].append({"name": "factory:parent"})
+        gh.issues[11] = {"title": "Stats: word count", "body": "Parent: #10\nSlice 1 of 3\nDone when: x\n",
+                         "labels": [{"name": "tier:T1"}], "state": "CLOSED", "comments": [], "events": []}
+        gh.say(10, "## Blocker\nApprove?")
+        gh.say(10, "ok")
+        gh.say(10, flow.MARK + json.dumps({"slices": [11], "n": 3, "auto": 1, "told": []}) + " -->")
+        with mock.patch.object(flow, "start_queued"):
+            code, _, err, _ = self.fx_in(self.main, gh, "advance")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(gh.issues[10]["state"], "OPEN")
+        self.assertEqual(gh.marker(10)["slices"], [11, 12, 13])
+        self.assertEqual(gh.issues[12]["body"], "Parent: #10\nSlice 2 of 3\nDepends on #11\nDone when: chars() counts characters\n")
+        self.assertEqual(self.queued(), [("12", 10)])
 
     def test_EditedListFilesNothingNew(self):  # after filing, the marker wins; extra lines are reported
         self.parent_wt()

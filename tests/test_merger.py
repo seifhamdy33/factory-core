@@ -292,3 +292,14 @@ class Queue(unittest.TestCase):
             (Path(d) / "event.json").write_text(json.dumps({"action": "closed", "pull_request": {}}), "utf-8")
             merger.main({"GITHUB_EVENT_PATH": str(Path(d) / "event.json"), "GITHUB_REPOSITORY": "o/r"}, Boom({}), MergeApi())
         self.assertIn("-> 502", err.getvalue())
+
+    def test_UnexpectedQueueDataNeverFailsTheJob(self):  # an API shape the walk didn't expect
+        class Odd(FakeApi):
+            def get_all(self, path, key=None, pages=30):
+                if path == "pulls?state=open":
+                    raise KeyError("head")
+                return super().get_all(path, key, pages)
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()) as err:
+            (Path(d) / "event.json").write_text(json.dumps({"action": "closed", "pull_request": {}}), "utf-8")
+            merger.main({"GITHUB_EVENT_PATH": str(Path(d) / "event.json"), "GITHUB_REPOSITORY": "o/r"}, Odd({}), MergeApi())
+        self.assertIn("'head'", err.getvalue())

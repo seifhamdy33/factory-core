@@ -160,7 +160,7 @@ def main(env=os.environ, api=None, merge_api=None):
             failed.append(n)
     try:  # the base branch's config, as for the ceiling
         advance_queue(api, merge_api, fl.load_cfg_text(gates.text_of(api.get("contents/.factory/config.toml")) or ""))
-    except SystemExit as e:  # a queue error never fails the job on its own
+    except (SystemExit, Exception) as e:  # noqa: BLE001 (a queue error never fails the job on its own)
         print(e, file=sys.stderr)
     if failed:
         raise SystemExit(f"factory merger: failed for {', '.join(f'#{n}' for n in failed)}")

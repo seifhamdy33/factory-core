@@ -234,13 +234,16 @@ class Flows(FactoryTest):
         fake = FakeRun({"gh issue view": {"title": "Add thing", "labels": [{"name": "tier:T1"}],
                                           "body": f"intro\n<!-- factory:spec -->\n{block}\n<!-- /factory:spec -->\n"}})
         write(ctx["work"] / "spec.md", "stale copy from an earlier build\n")
-        fl.save_state(ctx, stop={"count": 2, "sig": "x", "total": 8, "blocker_requested": True})  # an earlier launch's
+        fl.save_state(ctx, stop={"count": 2, "sig": "x", "total": 8, "blocker_requested": True,  # an earlier launch's
+                                 "blocker_consumed": "h1"})
         code, _, err, launch = self.fx_in(main, fake, "build", "7")
         self.assertEqual(code, 0, err)
         self.assertEqual((ctx["work"] / "spec.md").read_text("utf-8"), block + "\n")  # always rewritten from the issue
         st = fl.load_json(ctx["work"] / "state.json")
         self.assertEqual((st["phase"], st["tier"], st["spec_path"]), ("build", 1, ".factory/work/7/spec.md"))
-        self.assertEqual(st["stop"], {})  # H4: every build launch starts its red-stop count again
+        # H4: every build launch starts its red-stop count again; the Blocker already spent stays spent, so the old
+        # Blocker still in the notes can't free a red stop without verify
+        self.assertEqual(st["stop"], {"blocker_consumed": "h1"})
         w, prompt, phase = launch.call_args.args
         self.assertEqual((w["root"], phase), (wt, "build"))
         self.assertTrue(prompt.startswith("Implement the spec in .factory/work/7/spec.md, unattended"))
