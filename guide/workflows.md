@@ -172,18 +172,19 @@ setup so it doesn't recur.
 ## Answer a Blocker
 `fx` lists it; the same text is on the issue as a comment.
 1. Read the question and the session's best guess.
-2. Put the answer where the next session reads it. No phase reads issue comments by itself today, so a comment
-   alone is only a record:
-   - **stopped in shape:** shape reads the issue body. Edit the body (the intent, `Done when:` or the spec block),
-     then `fx shape <n>`.
-   - **stopped in build:** the build reads its notes file. Write your answer under the `## Blocker` section in the
-     notes (`.factory/work/<n>/progress.md` in the worktree, or your own notes file), then `fx build <n>`.
-   - **the cause is outside the code** (a missing secret, a broken service): fix it, then rerun the phase.
-3. Comment the same answer on the issue, so the record is complete.
+2. Reply on the issue with a comment. `fx shape` and `fx build` copy every comment by you (or the
+   `[authority] approver`) posted after the issue's first `## Blocker` comment into `.factory/work/<n>/answers.md`,
+   and the next session acts on it. Comments by anyone else are left out.
+3. Rerun the phase that stopped: `fx shape <n>` or `fx build <n>` (on GitHub, remove the `factory` label and add it
+   again: the run starts at shape). If the cause is outside the code (a missing secret, a broken service), fix it
+   first.
 
-The new session renames the answered Blocker to `## Blocker (resolved)`. Note that editing the Blocker text changes
-it, and the Stop gate lets one stop through for each new Blocker text without running verify; check the session
-renamed it before trusting its stop.
+To change what the change is, rather than answer a question, edit the issue body (the intent, `Done when:` or the
+spec block) and run `fx shape <n>`.
+
+The new session renames the answered Blocker to `## Blocker (resolved)`. Note that editing the Blocker text in the
+notes changes it, and the Stop gate lets one stop through for each new Blocker text without running verify; check
+the session renamed it before trusting its stop.
 
 **Re-shaping an issue** (`fx shape <n>` again) reuses its worktree. Don't change the issue's title or `type:` label
 in between: the branch name is recomputed from them, and `fx ship` then pushes a branch that doesn't exist.

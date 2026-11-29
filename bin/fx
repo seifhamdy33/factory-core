@@ -126,12 +126,20 @@ def intake(repo, n, iss, cfg, cmd):  # G6: act only on the owner's issues, or on
         if late := sorted({e.split()[0] for e in edits.splitlines() if e.split()[1] > at and e.split()[0].lower() not in ok}):
             refuse(f"#{n} was edited by {', '.join(late)} after it was marked ready (G6)",
                    f"read #{n} again; if it is still right, {again}, then fx {cmd} {n}")
+    return {x.lower() for x in (me, cfg["authority"]["approver"]) if x}  # the logins whose comments answer a Blocker
+
+def answers(w, n, owners):  # audit C: the owner's comments after the first `## Blocker` comment answer it
+    cs = [json.loads(x) for x in run(["gh", "api", "--paginate", f"repos/{w['repo']}/issues/{n}/comments", "--jq", '.[] | ['
+          '.user.login // "ghost", .created_at, (.body // "" | gsub("\\r"; ""))] | tojson']).split("\n") if x]  # not splitlines: U+2028
+    q = [i for i, c in enumerate(cs) if c[2].lstrip().startswith("## Block") and (c[0].lower() in owners or c[0].endswith("[bot]"))]
+    (w["work"] / "answers.md").write_text("".join(f"## {c[0]}, {c[1]}\n{c[2].strip()}\n\n" for i, c in enumerate(cs)  # rebuilt each run
+                                                  if q and i > q[0] and i not in q and c[0].lower() in owners), "utf-8")
 
 def cmd_shape(a):
     ctx, n, _ = resolve(a.ref)
     cfg, repo = ctx["cfg"], ctx["repo"]
     iss = gh_json("issue", "view", n, "-R", repo, "--json", "title,labels,body,author")
-    intake(repo, n, iss, cfg, "shape")
+    owners = intake(repo, n, iss, cfg, "shape")
     if "workspace" in cfg and "factory:parent" in {lb["name"] for lb in iss["labels"]}:
         refuse(f"#{n} is a workspace parent: /factory:idea split it into slices", "fx shape <key>#<slice> for each slice")
     main = main_root(ctx["root"])
@@ -158,6 +166,7 @@ def cmd_shape(a):
     m, w = re.search(r"^Parent: (\S+#\d+)\s*$", iss.get("body") or "", re.M), fl.repo_ctx(wt)
     fl.save_state(w, issue=n, repo=repo, branch=branch, worktree=str(wt), parent=m and m.group(1),
                   phase="shape", tier=label_tier(iss["labels"]), fx=(CORE / "bin" / "fx").as_posix())  # shape's PATH fallback
+    answers(w, n, owners)
     cmd = shlex.split(cfg["setup"]) if isinstance(cfg["setup"], str) else cfg["setup"]  # an argv list or one string
     if cmd and not w["state"].get("setup_done"):  # once per worktree, e.g. install dependencies
         print(f"Setting up the worktree: {' '.join(cmd)}", flush=True)
@@ -170,7 +179,7 @@ def cmd_build(a):
     w, n, ref = worktree_ctx(a.ref)
     cfg, wt, rel = w["cfg"], w["root"], f".factory/work/{n}"
     iss = gh_json("issue", "view", n, "-R", w["repo"], "--json", "title,labels,body,author")
-    intake(w["repo"], n, iss, cfg, "build")  # again: the build reads the body, which may have changed since shape
+    answers(w, n, intake(w["repo"], n, iss, cfg, "build"))  # again: the body may have changed since shape
     spec = spec_file(wt, cfg, n)
     t = max(label_tier(iss["labels"], w["state"].get("tier", 1)), tier.tier_num(spec and fl.load_spec(wt / spec)[0].get("tier")) or 0)
     if t >= 2:  # a T3 spec is approved on the PR (I7), not before the build
@@ -196,7 +205,8 @@ def cmd_build(a):
                   f" Then make the PR's checks pass. If `fx` is not on PATH, run {CORE.as_posix()}/bin/fx. When"
                   " a failure repeats past your setup's limit (3 if none), or the next step is irreversible or needs the"
                   f" owner, write a `## Blocker` section in {notes} with the question, post it as an issue comment, and stop."
-                  " Rename a Blocker the owner has answered to `## Blocker (resolved)`. Never add the spec-approved"
+                  f" {rel}/answers.md holds the owner's replies to Blockers on the issue (empty if none): act on them, and"
+                  " rename a Blocker the owner has answered to `## Blocker (resolved)`. Never add the spec-approved"
                   " label: only the owner approves a spec.",
                   "build")
 

@@ -27,8 +27,8 @@ workspace.
 |---|---|
 | `fx` | Cleans every merged worktree whose tree is clean, then `fx status`. A dirty one stays and is listed. |
 | `fx status` | A table of worktrees (issue, tier, phase, last verify, PR, ship state) and **Waiting on you**: T3 PRs needing `spec-approved`, PRs to review or merge, failed ships, Blockers, merged PRs to clean. Warns when the installed plugin differs from the clone. |
-| `fx shape <ref>` | Refuses a workspace `factory:parent` issue (shape its slices). Checks intake (G6), creates the branch and worktree from `origin/HEAD`, runs `setup` once, then starts the shape session in the background. Prints `Watch: claude attach <id>`. |
-| `fx build <ref>` | Checks intake again and that a spec exists for T1+ (T1: copies the issue's spec block into the worktree; T0: the issue becomes `intent.md`), then starts a fresh build session in the background. |
+| `fx shape <ref>` | Refuses a workspace `factory:parent` issue (shape its slices). Checks intake (G6), creates the branch and worktree from `origin/HEAD`, writes `answers.md` (replies to Blockers by you or the approver), runs `setup` once, then starts the shape session in the background. Prints `Watch: claude attach <id>`. |
+| `fx build <ref>` | Checks intake again, rewrites `answers.md`, and checks that a spec exists for T1+ (T1: copies the issue's spec block into the worktree; T0: the issue becomes `intent.md`), then starts a fresh build session in the background. |
 | `fx verify [--fast\|--full]` | Runs `.factory/verify` under the machine-wide slots, locks and timeouts, and records the result. |
 | `fx ship [n]` | Checks the packet, refuses uncommitted changes to tracked files, runs `verify --full`, pushes, opens the PR (labelled `tier:T<n>`; the label must exist) or updates its body (packet, then the head SHA and the `verify --full` lines, then `Closes #n`), writes the ledger row. The gates own the PR's tier label after that. |
 | `fx clean <ref>` | Only when GitHub shows the PR merged: updates the ledger row, archives notes and `packet.md`, stops the sessions `fx` started, removes the worktree and branch. |
@@ -243,7 +243,7 @@ own `config.toml` when the base branch has none (only an onboarding PR); that af
 | Path | What | Committed? |
 |---|---|---|
 | `.factory/config.toml`, `.factory/verify` | The overlay | Yes (gate files) |
-| `.factory/work/<n>/` (in the worktree) | `state.json` (phase, tier, spec path, session ids, PR, ship state), `progress.md` (default notes), `packet.md`, `pr_body.md`, T1 `spec.md` or T0 `intent.md` | No (git-ignored) |
+| `.factory/work/<n>/` (in the worktree) | `state.json` (phase, tier, spec path, session ids, PR, ship state), `progress.md` (default notes), `answers.md` (comments by you or the `[authority] approver` after the issue's first Blocker comment; empty when there is none; rebuilt by each `fx shape`/`fx build`), `packet.md`, `pr_body.md`, T1 `spec.md` or T0 `intent.md` | No (git-ignored) |
 | `docs/specs/<n>-<slug>.md` | T2/T3 specs | Yes, on the branch |
 | `~/.factory/locks/` | Verify slots and named locks | Machine-local |
 | `~/.factory/logs/hooks.jsonl` | Every hook and ship decision | Machine-local |

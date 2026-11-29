@@ -43,8 +43,9 @@ found in it.
 
 ## Blocker
 Write a `## Blocker` section in the notes with the question and your best guess. Post the same text as an issue
-comment (`gh issue comment <n> --body-file <file>`). Then end your turn. Rename a Blocker the owner has answered
-to `## Blocker (resolved)`.
+comment (`gh issue comment <n> --body-file <file>`). Then end your turn.
+`.factory/work/<n>/answers.md` holds the owner's replies to Blockers on the issue (fx collects only the owner's; empty
+if none). Act on them, and rename a Blocker the owner has answered to `## Blocker (resolved)`.
 
 ## Rules
 - Never rebase, force-push, merge or push. `fx ship` pushes, after the build. Never add the `spec-approved` label.
