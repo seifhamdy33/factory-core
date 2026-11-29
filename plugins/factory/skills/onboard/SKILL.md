@@ -48,7 +48,7 @@ answer, and give a recommended option.
 8. **PR.** On branch `factory/onboard`, one commit, then `gh pr create`, body starting `Closes #<issue>`. It holds:
    - a table of each overlay value with its reason;
    - the verify output and the mutation result (tool, sample, score, ceiling);
-   - what only the owner can do: the merger App and `MERGER_CLIENT_ID` (README section 6) when `gh variable list`
+   - what only the owner can do: the merger App and `MERGER_CLIENT_ID` (guide/setup.md step 6) when `gh variable list`
      doesn't show it, and a reminder to check the `MERGER_APP_KEY` secret (don't list or read secrets).
    It changes gate files, so it is T3. On a first onboarding no gate runs (the workflow isn't on the default branch
    yet): the owner reads it and merges. On a rerun the owner also adds `spec-approved` (integrity turns green).
