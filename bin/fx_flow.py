@@ -95,8 +95,8 @@ def start_queued(r, acts):  # queue order; closed issues drop out; a refused sta
     k = running(r)
     for e in list(q):
         iss = fx.gh_json("issue", "view", e["issue"], "-R", r["repo"], "--json", "state")
-        if iss["state"] != "OPEN" or e.get("parent") and fx.gh_json("issue", "view", e["parent"], "-R", r["repo"], "--json", "state")["state"] != "OPEN":
-            q.remove(e)  # closed, or a slice whose parent was closed
+        if iss["state"] != "OPEN" or str(e["issue"]) in r["wts"] or e.get("parent") and fx.gh_json("issue", "view", e["parent"], "-R", r["repo"], "--json", "state")["state"] != "OPEN":
+            q.remove(e)  # closed, started already (fx shape --force), or a slice whose parent closed
         elif not (why := why_wait(r, e["issue"], k)):
             try:
                 fx.cmd_shape(argparse.Namespace(ref=fx.ref_of(r, e["issue"]), force=True))

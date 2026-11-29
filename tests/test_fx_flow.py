@@ -82,6 +82,11 @@ class Queue(FlowTest):
             code, _, err, launch = self.fx_in(self.main, fake, "shape", "--force", "7")
         self.assertEqual(code, 0, err)
         self.assertEqual(launch.call_args.args[1:], ("/factory:shape 7", "shape"))
+        self.add_wt(7, sessions=["s7"])  # what that start left
+        with self.claude(agents(("s3", "finished"), ("s4b", "stopped"), ("s7", "busy"))):
+            _, _, err, launch = self.fx_in(self.main, fake, "advance")
+        launch.assert_not_called()  # already started: its queue entry goes, never a second launch
+        self.assertEqual(self.queue(), [], err)
         with self.claude(agents(("s3", "finished"), ("s4b", "stopped"))):
             self.assertEqual(self.fx_in(self.main, fake, "shape", "8")[3].call_count, 1)  # nothing live: starts
 
