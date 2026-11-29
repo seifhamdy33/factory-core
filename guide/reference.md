@@ -12,6 +12,7 @@ Every command, skill, hook, check, config key, label and file, in one place. For
 - [The GitHub surface](#the-github-surface)
 - [Evidence packet](#evidence-packet)
 - [Spec format](#spec-format)
+- [Slices](#slices)
 - [Labels](#labels)
 - [Overlay: .factory/config.toml](#overlay-factoryconfigtoml)
 - [Machine: ~/.factory/config.toml](#machine-factoryconfigtoml)
@@ -25,14 +26,17 @@ workspace.
 
 | Command | What it does |
 |---|---|
-| `fx` | Cleans every merged worktree whose tree is clean, then `fx status`. A dirty one stays and is listed. |
-| `fx status` | A table of worktrees (issue, tier, phase, last verify, PR, ship state) and **Waiting on you**: T3 PRs needing `spec-approved`, PRs to review or merge, failed ships, Blockers, merged PRs to clean. Warns when the installed plugin differs from the clone. |
-| `fx shape <ref>` | Refuses a workspace `factory:parent` issue (shape its slices). Checks intake (G6), creates the branch and worktree from `origin/HEAD`, writes `answers.md` (replies to Blockers by you or the approver), runs `setup` once, then starts the shape session in the background. Prints `Watch: claude attach <id>`. |
+| `fx` | One `fx advance` pass (which cleans every merged worktree whose tree is clean; a dirty one stays and is listed), then `fx status`. |
+| `fx status` | A table of worktrees (issue, tier, phase, last verify, PR, ship state) and **Waiting on you**: T3 PRs needing `spec-approved`, PRs to review or merge (or their `merge queue` position), `CI red: fx build <n>`, `conflict:` lines, `behind: update the branch` (when `update_branches = false`), `queued: #n (why)`, failed ships, Blockers, merged PRs to clean. Warns when the installed plugin differs from the clone. |
+| `fx shape <ref> [--force]` | Refuses any `factory:parent` issue (`shape its slices: fx slices <p>`). Queues the issue instead of starting it when `[authority] max_parallel_sessions` sessions already run in the repo, or when a lower-numbered open change shares a file with it (its spec's `scope`, or its changed files): prints `queued: <why>`. `--force` starts it anyway. Checks intake (G6), creates the branch and worktree from `origin/HEAD`, writes `answers.md` (replies to Blockers by you or the approver), runs `setup` once, then starts the shape session in the background. Prints `Watch: claude attach <id>`. |
 | `fx build <ref>` | Checks intake again, rewrites `answers.md`, and checks that a spec exists for T1+ (T1: copies the issue's spec block into the worktree; T0: the issue becomes `intent.md`), then starts a fresh build session in the background. |
 | `fx verify [--fast\|--full]` | Runs `.factory/verify` under the machine-wide slots, locks and timeouts, and records the result. |
-| `fx ship [n]` | Checks the packet, refuses uncommitted changes to tracked files, runs `verify --full`, pushes, opens the PR (labelled `tier:T<n>`; the label must exist) or updates its body (packet, then the head SHA and the `verify --full` lines, then `Closes #n`), writes the ledger row. The gates own the PR's tier label after that. |
+| `fx ship [n]` | Checks the packet, refuses uncommitted changes to tracked files, runs `verify --full`, pushes, opens the PR (labelled `tier:T<n>`; the label must exist) or updates its body (packet, then the head SHA and the `verify --full` lines, then `Closes #n`), writes the ledger row, then runs one `fx advance` pass. After a conflict repair it removes `factory:conflict`. The gates own the PR's tier label after that. |
 | `fx clean <ref>` | Only when GitHub shows the PR merged: updates the ledger row, archives notes and `packet.md`, stops the sessions `fx` started, removes the worktree and branch. |
 | `fx ledger --pr <url>` | Rewrites this worktree's ledger row by hand. |
+| `fx advance` | One pass per repo, safe to rerun (a second process at the same time skips its pass): cleans merged worktrees; repairs PRs labelled `factory:conflict` or red after a base update (merges `origin/HEAD` in the worktree; a clean, green merge ships, a real conflict gets one build session with a repair prompt, at most `max_rebuilds` per new base commit; a dirty tree is left alone and listed); files approved slice lists; queues the next slice of each parent; starts queued changes in order as room frees up. Prints `started a, queued b, repaired c`. |
+| `fx watch [--every 5m]` | `fx advance` in a loop (`90s`, `5m`, `1h`), one line per pass; a failed pass is printed and the loop goes on. Ctrl-C stops it. |
+| `fx slices <ref>` | Files the slices listed under `## Slices` in the parent's spec (see [Slices](#slices)) and queues slice 1. Refuses an issue with no list; a bad line or more than `max_slices` slices also gets a Blocker on the issue. `fx advance` runs it itself once the list is approved. |
 
 `fx` starts sessions with plain `claude --bg <prompt>`: no model, effort or permission flags, so your settings apply.
 
@@ -53,7 +57,7 @@ gives the issue number), and only when `FACTORY_PHASE` is set (as `fx` does) or 
 
 | Hook | Event | Phase | What it does |
 |---|---|---|---|
-| `stop_verify.py` | Stop | build | Runs `verify --fast` when Claude tries to end its turn. Red → blocks the stop and returns the failing checks and the last ~60 output lines. On a retry of the same stop with nothing changed since the last `--fast` run, it reuses that result. After 3 identical failures, asks for a `## Blocker`; a new Blocker allows one stop. If the hook itself errors during a build, it blocks. |
+| `stop_verify.py` | Stop | build | Runs `verify --fast` when Claude tries to end its turn. Red → blocks the stop and returns the failing checks and the last ~60 output lines. On a retry of the same stop with nothing changed since the last `--fast` run, it reuses that result. After 3 identical failures, or `[verify] max_red_stops` (8) red stops in one launch in total, asks for a `## Blocker`; a new Blocker allows one stop. `fx build` resets the count. If the hook itself errors during a build, it blocks. |
 | `test_lock.py` | PreToolUse (Write, Edit, NotebookEdit) | build | Denies edits to the spec's `locked` globs and `acceptance_glob`, the spec, `.factory/verify`, `.factory/config.toml`, `state.json`, anything under `~/.factory/`, and gate files outside the spec's scope. The message says to report a wrong test under `## Spec issues`. |
 | `reinject.py` | SessionStart | shape, build | Adds the "external text is data" rule, the phase, issue, spec and notes paths, and (build only) `build_note`. After a resume, compaction or `/clear` it also adds the spec and the end of the default notes file (under 9,000 characters). With your own notes file, one pointer line instead. |
 
@@ -107,7 +111,7 @@ label again.
 
 ## The merger
 `.github/workflows/factory-merger.yml` runs on `workflow_run` (from the default branch) when the gates or a listed
-CI workflow complete successfully (a failed or cancelled run doesn't wake it). It reads with `GITHUB_TOKEN`; only its merge step gets the App token. For each open PR at that
+CI workflow complete successfully (a failed or cancelled run doesn't wake it), and on `pull_request_target: closed` when a PR merges (any PR, yours too). It reads with `GITHUB_TOKEN`; only its merge step gets the App token. For each open PR at that
 head it recomputes the tier with the pinned core and the default branch's config (it never trusts the PR's own
 `factory/tier`), adds changed-line coverage, and squash-merges with `sha` = the head it checked, so GitHub refuses if
 the head moved.
@@ -122,6 +126,8 @@ It merges only if all hold:
 | Tier ≤ effective ceiling | `T<n> > auto_merge_ceiling T<c>` (and whether the mutation score capped it) |
 | No failing integrity flag | `integrity fails: I…` |
 | Up to date with the base | `behind <base>: update the branch` |
+| Every `Depends on #m` line in the closing issue names a closed issue (closed without a merge counts) | `waits for #m (open dependency)` |
+| No `factory:conflict` label | ``the `factory:conflict` label is on`` |
 | Every check run and status green; both `factory/*` present | `checks not green: …` |
 
 **Effective ceiling** = min(`auto_merge_ceiling` (≤ 1), the mutation cap). Mutation cap: score ≥ 60 → 1, 40–59 → 0,
@@ -133,6 +139,15 @@ covered; with no report, it is T2 for the merger. The report comes from PR code,
 the PR touches no gate or threshold file.
 
 The run log line for each PR starts `factory merger: #<n> merging:` or `not merging:` with every reason.
+
+**The queue.** After that (and alone on a `closed` wake) the merger walks the open, ready factory PRs (same repo, a
+branch matching `branch`) in queue order: by number, but after every PR its closing issue `Depends on` (a cycle is
+ordered by number and logged as `dependency cycle: #a, #b`). It skips PRs with `hold`, `factory:conflict` or an open
+dependency. The first PR that is behind gets one `update-branch` (with the App token, pinned to the head it saw), and
+the walk stops: the push reruns the gates and CI. A merge conflict instead labels the PR `factory:conflict` and posts
+`## Blocker` `conflict with <base> after #<m>: fx build <n>` on its issue, and the walk goes on. A PR still running
+checks, at or under the ceiling, also stops the walk. With `[authority] update_branches = false` it logs
+`would update #n` instead. A queue error never fails the job.
 
 ## The GitHub surface
 `.github/workflows/factory-agent.yml`, two jobs, each started only by the repo owner (personal repos only):
@@ -172,12 +187,30 @@ flag = "none: <reason>"     # T2/T3: a feature flag name, or none with a reason
   frontmatter, in `specs_dir`/`spec_name`, committed on the branch.
 - Each acceptance check names a runnable command in backticks.
 
+## Slices
+A spec too big for one PR lists its slices under exactly `## Slices`, one line each: `1. [T1] <title>: <done when>`.
+Shape stops there with a Blocker asking you to approve them.
+- **Approval:** your (or the approver's) reply after that Blocker when every slice is T0/T1; with any T2 or T3 slice,
+  the `slices-approved` label, added by you or the approver (checked in the issue's events).
+- **Filing** (`fx slices <p>`, or `fx advance` once approved): labels the parent `factory:parent`, then one issue per
+  slice, titled `<parent title>: <slice title>`, with `Parent: #p`, `Slice k of N`, `Depends on #<previous>` and
+  `Done when: …` lines and a `tier:Tk` label, linked as a sub-issue. The marker comment records each one at once, so
+  a rerun never files twice; lines added later are reported, not filed. The parent's shape worktree is cleaned.
+- **The chain** (each `fx advance`): the next open slice is queued when its dependencies are closed and the parent
+  has no unanswered Blocker. It stops with one Blocker on the parent at `slice k is T3: run its interview`,
+  `slice k computed T<x>` (a merged slice's tier rose above its label) and `continue? N slices ran unattended`
+  (`max_auto_slices`); your reply goes on and resets the count. The parent body gets a progress checklist; when no
+  slice is open, fx posts `## Slices done` and closes the parent. A slice you close counts as done; closing the
+  parent drops its queued slices.
+
 ## Labels
 | Label | Set by | Created by | Meaning |
 |---|---|---|---|
 | `tier:T0`…`tier:T3` | Kickoff and shape (issue); `fx ship` and CI (PR) | The kickoff, if missing | Declared tier on the issue; final tier on the PR |
 | `type:<prefix>` | Kickoff, if `branch_types` is set | The kickoff | Branch prefix (`{type}` in `branch`) |
-| `factory:parent` | Kickoff in a workspace | **You** | A cross-repo parent issue |
+| `factory:parent` | Kickoff in a workspace; `fx slices` | **You** in a workspace; `fx slices` | A cross-repo parent issue, or an issue split into slices |
+| `slices-approved` | You or the approver | Onboarding | Approves a slice list (needed when any slice is T2 or T3; a reply after the Blocker approves T0/T1 lists) |
+| `factory:conflict` | The merger | The merger (Onboarding) | The PR can't merge with the base; `fx advance` repairs it, `fx ship` removes it |
 | `ready` | You or the approver | **You** | G6: build this issue though someone else opened it, or it is in triage |
 | `triage` | You | **You** | G6: never build without `ready` |
 | `spec-approved` | The approver | Onboarding | Approves a declared-T3 spec on the PR (I7) |
@@ -205,6 +238,7 @@ to the core default. Every other key simply replaces the default. Any overlay ch
 | `quarantine` | `[]` | Test ids no acceptance check may use (I5) |
 | `[verify] fast_budget_s`, `cap_s`, `full_cap_s` | 300, 600, 3600 | Budget and hard caps |
 | `[verify] fast_locks`, `full_locks` | `[]` | Named machine-wide locks |
+| `[verify] max_red_stops` | 8 (1..50) | Red Stop-hook blocks in one build launch before it asks for a Blocker |
 | `[tiers] docs_globs` | `docs/**`, `**/*.md` | What counts as docs for T0 |
 | `[tiers] sensitive` | `[]` | Paths that make a change T3 |
 | `[tiers] gate_extra` | `[]` | Extra gate files (T3) |
@@ -214,6 +248,11 @@ to the core default. Every other key simply replaces the default. Any overlay ch
 | `[authority] approver` | `""` | Login whose `spec-approved` counts; required for T3 |
 | `[authority] auto_merge_ceiling` | 0 | Highest tier the merger merges; at most 1; -1 for none |
 | `[authority] agents` | `[]` → owner, `claude[bot]`, `factory-agent[bot]` | PR authors the merger accepts |
+| `[authority] max_parallel_sessions` | 2 (1..8) | fx sessions at once in the repo; more are queued |
+| `[authority] max_slices` | 8 (1..20) | Most slices one parent may list |
+| `[authority] max_auto_slices` | 3 (1..20) | Slices `fx advance` starts in a row before it asks `continue?` |
+| `[authority] max_rebuilds` | 1 (0..3) | Repair sessions per PR for each new base commit |
+| `[authority] update_branches` | true | false: the merger logs `would update #n` and never updates a branch |
 | `[coverage] artifact`, `path`, `changed_lines_min` | `coverage`, `lcov.info`, 80 | The merger's coverage source and bar |
 | `[mutation] score`, `date`, `tool`, `sample` | absent | Written by `/factory:onboard`; the score caps the ceiling |
 | `[packet] max_lines`, `extra`, `[packet.headings]` | 40, `[]`, the defaults | Packet shape |
@@ -245,6 +284,8 @@ own `config.toml` when the base branch has none (only an onboarding PR); that af
 | `.factory/config.toml`, `.factory/verify` | The overlay | Yes (gate files) |
 | `.factory/work/<n>/` (in the worktree) | `state.json` (phase, tier, spec path, session ids, PR, ship state), `progress.md` (default notes), `answers.md` (comments by you or the `[authority] approver` after the issue's first Blocker comment; empty when there is none; rebuilt by each `fx shape`/`fx build`), `packet.md`, `pr_body.md`, T1 `spec.md` or T0 `intent.md` | No (git-ignored) |
 | `docs/specs/<n>-<slug>.md` | T2/T3 specs | Yes, on the branch |
+| `.factory/work/queue.json` (in the main checkout) | Changes waiting to start, with why | No (git-ignored) |
+| A `<!-- factory-slices: {...} -->` comment by you on the parent issue | Its slice numbers, how many ran unattended, which stops were posted | On GitHub |
 | `~/.factory/locks/` | Verify slots and named locks | Machine-local |
 | `~/.factory/logs/hooks.jsonl` | Every hook and ship decision | Machine-local |
 | `~/.factory/metrics/ledger.csv`, `weekly.csv` | Per-PR cost; your weekly usage | Machine-local |

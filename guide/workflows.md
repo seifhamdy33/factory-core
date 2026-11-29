@@ -17,6 +17,7 @@ defined in [Concepts](concepts.md).
 
 **While it runs**
 - [See where everything is](#see-where-everything-is)
+- [Leave fx watch running](#leave-fx-watch-running)
 - [Watch or steer a session](#watch-or-steer-a-session)
 - [Answer a Blocker](#answer-a-blocker)
 - [The tier went up](#the-tier-went-up)
@@ -105,8 +106,19 @@ Auth, money, data deletion, CI, `.claude/`, `.factory/`, `CLAUDE.md`, or a `[tie
 - A PR that only *computes* T3 (say a T1 that touched `CLAUDE.md`) needs your review, not the label.
 
 ## A change too big for one PR
-Say so at kickoff, or let shape decide: it lists slices under `## Slices` in the spec and shapes only the first.
-After the first PR merges, start the next slice as its own kickoff ("factory: slice 2 of #57").
+Say so at kickoff, or let shape decide. Shape then writes the spec with a `## Slices` list instead of tests, one line
+per slice (`1. [T1] word count: words() counts words`), each with its own tier, and stops with a Blocker:
+1. Read the list. Reply on the issue to approve it ("ok"). If any slice is T2 or T3, add the `slices-approved` label
+   instead: a reply isn't enough.
+2. The next `fx advance` (bare `fx`, `fx watch`, or `fx slices <n>` at once) files each slice as a sub-issue of the
+   parent, each depending on the one before, labels the parent `factory:parent`, and starts slice 1.
+3. Each slice runs as a normal change: its own shape, build and PR. When one merges, the next starts by itself, and
+   the parent's checklist ticks it off.
+4. The chain stops and asks you on the parent when the next slice is T3 (`run its interview`: kick it off yourself),
+   when a merged slice's tier came out higher than its label, and after `max_auto_slices` (3) slices in a row
+   (`continue?`). Reply to go on.
+5. When the last slice is done, fx comments `## Slices done` and closes the parent. To stop early, close the parent:
+   queued slices are dropped. To skip a slice, close it.
 
 ## A change across repos
 In a workspace repo (its `.factory/config.toml` has a `[workspace]` table listing the repos and their merge order):
@@ -145,20 +157,43 @@ starts a build by itself.
 The same rule holds on the GitHub surface: the `factory` label on someone else's issue needs `ready` too.
 
 ## Several changes at once
-Kick off as many as you like; each gets its own branch, worktree and background sessions. Verifies share the
-machine: at most `verify_slots` (2) run at once, and every `--full` takes an exclusive lock. If two repos' checks
-fight over one resource (a docker stack, a port), name it in `[verify] fast_locks`/`full_locks`.
+Kick off as many as you like; each gets its own branch and worktree. At most `[authority] max_parallel_sessions` (2)
+run at once per repo. `fx shape` queues the rest (`queued: 2 sessions running`), and also queues a change that shares
+a file with a lower-numbered open one (`waits for #12 (overlap: src/api.py)`), so the two don't conflict.
+`fx shape <n> --force` starts it anyway.
+- Queued changes start as room frees up, in order, on each `fx advance`: bare `fx`, `fx ship`, or
+  [`fx watch`](#leave-fx-watch-running).
+- PRs merge one at a time. After each merge (the merger's or yours), the merger updates the next PR in line with the
+  base so its checks rerun; `fx` shows its `merge queue` position. A `Depends on #m` line in the issue holds a PR
+  until #m is closed.
+- A PR that no longer merges cleanly gets `factory:conflict` and a Blocker. `fx advance` merges the base in its
+  worktree: a clean merge ships again; a real conflict starts one repair session (`max_rebuilds`). If you have
+  uncommitted changes there, `fx` says `conflict: commit or stash in <path>` and waits for you.
+- A PR whose CI is red shows `CI red: fx build <n>` under Waiting on you.
+
+Verifies share the machine: at most `verify_slots` (2) run at once, and every `--full` takes an exclusive lock. If two
+repos' checks fight over one resource (a docker stack, a port), name it in `[verify] fast_locks`/`full_locks`.
 
 ---
 
 ## See where everything is
 ```sh
-fx            # cleans merged worktrees, then shows status
+fx            # one fx advance pass (cleans merged worktrees, starts queued work), then status
 fx status     # status only
 ```
 The table shows each worktree's issue, tier, phase, last verify, PR and ship state. **Waiting on you** lists T3 PRs
-that need `spec-approved`, PRs to review or merge, failed ships, open Blockers, and merged PRs to clean. Run it from
+that need `spec-approved`, PRs to review or merge (with their merge queue position), red CI, conflicts, queued
+changes, failed ships, open Blockers, and merged PRs to clean. Run it from
 any checkout of the repo (or the workspace repo for all of them).
+
+## Leave fx watch running
+```sh
+fx watch              # one fx advance pass every 5 minutes
+fx watch --every 2m
+```
+Each pass starts queued changes, repairs conflicts, files approved slices and starts the next slice, then prints one
+line (`14:05 started 1, queued 2, repaired 0, waiting 3`). A failed pass prints why and the loop goes on; Ctrl-C stops
+it. Without it, the same happens whenever you run `fx`. Two at once is safe: the second skips its pass.
 
 ## Watch or steer a session
 - `claude attach <id>`: the id is in the `Watch:` line and in `.factory/work/<n>/state.json`.

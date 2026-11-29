@@ -48,7 +48,9 @@ claude plugin list      # factory@factory-core should be listed and enabled
 
 ## 2. Put fx on PATH
 Add `<core>/bin` to PATH. `bin/fx` is the Python script; `bin/fx.cmd` wraps it for Windows shells. Check with `fx`
-in any repo: it prints a status table (empty at first).
+in any repo: it prints a status table (empty at first). Optionally leave `fx watch` running in a terminal: every
+5 minutes it starts queued changes, repairs conflicts and advances slices (see
+[Leave fx watch running](workflows.md#leave-fx-watch-running)).
 
 ## 3. Trust each repo once
 Run `claude` once in the repo's main checkout and accept the trust prompt. Its worktrees are then trusted too.
@@ -71,7 +73,7 @@ It reads the stack, test, lint and CI setup, asks only what the repo can't answe
 - a mutation sample (up to 3 most-changed modules, at most 15 minutes) and the ceiling it allows;
 - `.github/workflows/factory.yml` and `factory-merger.yml`, pinned to the current core SHA;
 - optionally `factory-agent.yml` (it asks);
-- the labels `spec-approved`, `hold`, `audit:ok`, `escaped` (create `ready`, `triage`, `factory` and, in a
+- the labels `spec-approved`, `hold`, `audit:ok`, `escaped`, `factory:conflict`, `slices-approved` (create `ready`, `triage`, `factory` and, in a
   workspace, `factory:parent` yourself when you need them);
 - a `tier:T3` "Factory onboarding" issue and a spec file scoped to exactly the files the PR changes.
 
@@ -100,7 +102,8 @@ adds their workflow.
 4. Copy `plugins/factory/templates/factory.yml` to **exactly** `.github/workflows/factory.yml`. Replace
    `__FACTORY_CORE_REPO__` with `<owner>/factory-core` and `__FACTORY_CORE_SHA__` with a full commit SHA (approval
    pins are accepted only from runs of that exact path).
-5. Create the labels: `gh label create spec-approved`, and `hold`, `audit:ok`, `escaped` if you use the merger. The
+5. Create the labels: `gh label create spec-approved`, `slices-approved`, and `hold`, `audit:ok`, `escaped`,
+   `factory:conflict` if you use the merger. The
    kickoff creates missing `tier:` and `type:` labels itself.
 6. Optional: `setup` (a dependency install `fx shape` runs once per worktree), `branch_types`, CODEOWNERS for gate
    files.
@@ -133,6 +136,9 @@ The merger merges a PR without you when **all** of these hold:
 
 A code change counts as T1 only if at least 80% of its added code lines are covered (`[coverage] changed_lines_min`);
 otherwise, or with no coverage report, the merger treats it as T2.
+
+It also keeps the queue moving: after each run, and whenever a PR merges (yours too), it updates the first factory
+PR that is behind the base, so its checks rerun. `[authority] update_branches = false` turns that off.
 
 Steps:
 1. Create a GitHub App (Settings → Developer settings → GitHub Apps) with repository permissions **Contents**,

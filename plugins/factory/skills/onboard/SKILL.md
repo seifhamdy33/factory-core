@@ -40,7 +40,7 @@ answer, and give a recommended option.
    marketplace repo the plugin came from, `__FACTORY_CORE_SHA__` with its current default-branch SHA
    (`git ls-remote https://github.com/<core>.git HEAD`), and the merger's `workflows:` with every workflow that
    runs on pull requests. Ask whether to add `factory-agent.yml` (kick off from GitHub; README section 5).
-6. **Labels.** Create any missing: `spec-approved`, `hold`, `audit:ok`, `escaped`.
+6. **Labels.** Create any missing: `spec-approved`, `hold`, `audit:ok`, `escaped`, `factory:conflict`, `slices-approved`.
 7. **Spec (I6, I7).** Open an issue "Factory onboarding" with the `tier:T3` label. On the branch, write the spec to
    `specs_dir`/`spec_name` (defaults `docs/specs/{issue}-{slug}.md`) from `${CLAUDE_PLUGIN_ROOT}/templates/spec.md`:
    `id` = the issue, `tier = 3`, `scope` = exactly the files the PR changes, `locked = []`, `flag = "none: setup"`;

@@ -264,9 +264,10 @@ Required checks:
 6. **`factory/packet`** (`packet_lint.py`): PR body has the packet headings, ≤ 40 lines, "Not verified" non-empty (T1+).
 
 ### 3.11 Merger (`ci/merger.yml`, Phase 2)
-- Triggered by `workflow_run` (completion of gates) and `pull_request_review`. It runs from the **default branch**, so a PR can't modify it.
+- Triggered by `workflow_run` (completion of gates and listed CI) and `pull_request_target: closed` (any merge, D30). It runs from the **default branch**, so a PR can't modify it.
 - **It never trusts the PR's own `factory/tier` result.** It recomputes the tier with main's copy of `tier.py` and `integrity.py` against the PR diff fetched through the API. It must never execute PR code.
-- Merges (squash) only if: computed tier ≤ `auto_merge_ceiling` from **main's** config, all required checks green, branch up to date, PR author is the agent identity, no `hold` label.
+- Merges (squash) only if: computed tier ≤ `auto_merge_ceiling` from **main's** config, all required checks green, branch up to date, PR author is the agent identity, no `hold` label, no `factory:conflict` label, and every `Depends on #m` of its issue closed (D30).
+- **Merge queue (D30):** after each wake it walks the factory PRs in queue order (number, after dependencies) and updates the first behind one with `update-branch` (App token, `expected_head_sha`), so its gates and CI rerun; a merge conflict labels it `factory:conflict` with a Blocker. `[authority] update_branches = false` is the kill switch. Starting work in parallel, conflict repair and slices live in `fx advance` (`bin/fx_flow.py`).
 - Merges with the merger GitHub App token, so workflows on the default branch (the staging deploy) run on the merge; a GITHUB_TOKEN merge would trigger none. Where the user adds a ruleset (3.12), the App is its bypass actor.
 
 ### 3.12 GitHub settings (optional hardening, per repo; ask before changing existing repos)
@@ -285,6 +286,7 @@ Multi-agent orchestration by default; spec-framework templates (PRDs, user stori
 ### Status (2026-11-28)
 **Done, proved on the dummy repo `factory-dummy` only** (the owner's pilot repos stay untouched until the owner onboards them):
 - Phase 0, Phase 1, Phase 1b (D23, #1–#4), Phase 1c (#5–#9), Phase 2 (D24, D25, #10–#12; red-team (a)–(j) passed, (g) dropped by D25), Phase 3 tasks 1, 2, 4 and 5 (D26, #13, #14).
+- The owner's D29 requirements: merge order, parallel sessions and long-horizon slices, with H4 and C2 (D30, #19).
 
 **The gap that comes first: real use.** The 2 weeks of use on a real pilot repo (Phase 1) haven't happened; every metric so far is test traffic. Phases 4 and 5 need real data (past PRs, a noise floor, review incidents). Order:
 1. Phase 3 task 3: the owner runs `/factory:onboard` in each active repo, reads the spec issue, adds `spec-approved`, merges.
