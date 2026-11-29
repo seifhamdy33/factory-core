@@ -191,7 +191,7 @@ def cmd_build(a):
     else:
         spec_path = f"{rel}/intent.md"
         (wt / spec_path).write_text(f"# {iss['title']}\n\n{(iss['body'] or '').strip()}\n", "utf-8")
-    fl.save_state(w, phase="build", tier=t, spec_path=spec_path)
+    fl.save_state(w, phase="build", tier=t, spec_path=spec_path, stop={})  # H4: a new launch starts its stop count at 0
     notes = p.relative_to(wt).as_posix() if (p := fl.notes_path(w)).is_relative_to(wt) else str(p)  # a user path may sit outside
     bg = os.environ.get("FACTORY_NEXT") and "in the foreground, subagents too (Bash timeout up to 600000): the run ends at its first wait"
     return launch(w, f"Implement the spec in {spec_path}, unattended: nobody is watching. Keep {notes} current. Run"

@@ -129,6 +129,35 @@ class Config(unittest.TestCase):
         self.assertEqual(fl.load_cfg_text('[authority]\nauto_merge_ceiling = -5\n')["authority"]["auto_merge_ceiling"], -1)
         self.assertEqual(fl.load_cfg_text('[authority]\nauto_merge_ceiling = 0.5\n')["authority"]["auto_merge_ceiling"], 0)
 
+    def test_FlowKeysClamped(self):  # D30: whole numbers inside two-sided bounds; junk falls back to the core default
+        au = lambda text: fl.load_cfg_text(f"[authority]\n{text}\n")["authority"]  # noqa: E731
+        self.assertEqual({k: au("")[k] for k in ("max_parallel_sessions", "max_slices", "max_auto_slices", "max_rebuilds",
+                                                  "update_branches")},
+                         {"max_parallel_sessions": 2, "max_slices": 8, "max_auto_slices": 3, "max_rebuilds": 1,
+                          "update_branches": True})
+        for key, lo, hi in (("max_parallel_sessions", 1, 8), ("max_slices", 1, 20), ("max_auto_slices", 1, 20),
+                            ("max_rebuilds", 0, 3)):
+            with self.subTest(key):
+                self.assertEqual([au(f"{key} = {v}")[key] for v in (-4, 999, "2.9", '"x"', "nan", "true")],
+                                 [lo, hi, 2, *[fl.DEFAULTS["authority"][key]] * 3])
+        self.assertIs(au("update_branches = false")["update_branches"], False)
+        self.assertIs(au('update_branches = "no"')["update_branches"], True)  # not a bool: the default
+
+    def test_Deps(self):
+        body = "Parent: #1\r\nDepends on #12\nDepends on #3  \nDepends on #12\n- Depends on #9\nDepends on #4 and #5\n"
+        self.assertEqual(fl.deps(body), [12, 3])  # whole lines only, CRLF too, each once
+        self.assertEqual(fl.deps(None), [])
+
+    def test_QueueOrder(self):
+        prs = lambda *pairs: [{"number": n, "issue": i} for n, i in pairs]  # noqa: E731
+        q = fl.queue_order(prs((20, 5), (21, 6), (22, 7)), {5: "Depends on #7", 7: "Depends on #6"})
+        self.assertEqual(([p["number"] for p in q[0]], q[1]), ([21, 22, 20], []))  # deps first
+        q = fl.queue_order(prs((20, 5), (21, 6)), {5: "Depends on #99", 6: "Depends on #20"})  # by PR number; #99 not queued
+        self.assertEqual(([p["number"] for p in q[0]], q[1]), ([20, 21], []))
+        q = fl.queue_order(prs((20, 5), (21, 6), (22, 7), (19, 4)), {5: "Depends on #6", 6: "Depends on #5", 7: "Depends on #5"})
+        self.assertEqual(([p["number"] for p in q[0]], q[1]), ([19, 20, 21, 22], [20, 21, 22]))  # a cycle: by number
+        self.assertEqual(fl.queue_order(prs((3, 3)), {3: "Depends on #3"})[1], [])  # itself: ignored
+
     def test_ParseIssue(self):
         self.assertEqual(fl.parse_issue("f/{issue}-{slug}", "f/12-add-x"), "12")
         self.assertEqual(fl.parse_issue("{type}/{issue}-{slug}", "fix/3-a"), "3")

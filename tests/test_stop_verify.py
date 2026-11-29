@@ -46,6 +46,25 @@ class StopVerify(FactoryTest):
         self.assertEqual(self.stop(ctx)[0], 2)
         self.assertEqual(self.stop_state(ctx)["count"], 1)
 
+    def test_TotalRedStopsCap(self):  # H4: different failures never make 3 in a row, but the launch's total is capped
+        def red(name):
+            return {"ok": False, "failed": [name], "reason": "fail", "tail": ""}
+        green = {"ok": True, "failed": [], "reason": "ok", "tail": ""}
+        for cfg, cap in (('project = "d"\n', 8), ('project = "d"\n[verify]\nmax_red_stops = 3\n', 3)):
+            with self.subTest(cap=cap):
+                ctx = self.build_ctx(cfg=cfg, name=f"repo{cap}")
+                reds = [red("unit" if i % 2 else "lint") for i in range(cap - 2)] + [red("other")]
+                with mock.patch.object(fl, "run_verify", side_effect=[reds[0], green, *reds[1:], red("last")]):
+                    results = [self.stop(ctx) for _ in range(cap + 1)]
+                self.assertEqual([c for c, _ in results], [2, 0] + [2] * (cap - 1))  # a green stop keeps the total
+                self.assertFalse(any(m.startswith("Stop iterating") for _, m in results[:-1]))
+                self.assertTrue(results[-1][1].startswith(sv.BLOCKER_ASK.format(notes=NOTES)))
+                st = self.stop_state(ctx)
+                self.assertEqual((st["total"], st["count"], st["blocker_requested"]), (cap, 1, True))
+                self.assertEqual(self.log_lines()[-1]["total"], cap)
+        self.assertEqual([fl.load_cfg_text(f"[verify]\nmax_red_stops = {v}\n")["verify"]["max_red_stops"]
+                          for v in ("0", "99", "4.7", "true", "nan")], [1, 50, 4, 8, 8])
+
     def test_BlockerBeforeStrikesAllowsOnce(self):
         ctx = self.build_ctx(verify=RED)
         self.assertEqual(self.stop(ctx)[0], 2)  # one strike only

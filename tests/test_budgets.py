@@ -7,7 +7,7 @@ BUDGETS = {
     "plugins/factory/hooks/stop_verify.py": 150,
     "plugins/factory/hooks/test_lock.py": 80,
     "plugins/factory/hooks/reinject.py": 60,
-    "plugins/factory/lib/factory_lib.py": 265,  # owner 2026-11-27: raised from 200 (Windows Job Object tree kill); 2026-11-28: to 260 (G6, Phase 1c); D27: to 265 (audit A1)
+    "plugins/factory/lib/factory_lib.py": 280,  # owner 2026-11-27: raised from 200 (Windows Job Object tree kill); 2026-11-28: to 260 (G6, Phase 1c); D27: to 265 (audit A1); D30: to 280 (queue order, flow keys)
     "plugins/factory/skills/idea/SKILL.md": 50,  # D23: it now holds the interview
     "plugins/factory/skills/shape/SKILL.md": 60,
     "plugins/factory/skills/onboard/SKILL.md": 70,  # new in Phase 3 (D26), stated to the owner
@@ -16,7 +16,7 @@ BUDGETS = {
     "ci/gates.py": 215,  # D27: raised from 200 (audit A2, A3: tier history, acceptance lock)
     "ci/tier.py": 200,
     "ci/integrity.py": 200,
-    "ci/merger.py": 120,  # new in Phase 2 (D24), stated to the owner
+    "ci/merger.py": 170,  # new in Phase 2 (D24), stated to the owner; D30: to 170 (the merge queue)
     "metrics/ledger.py": 150,
     "metrics/report.py": 180,  # new in Phase 3 (D26), stated to the owner
 }
