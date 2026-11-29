@@ -11,8 +11,9 @@ BUDGETS = {
     "plugins/factory/skills/idea/SKILL.md": 50,  # D23: it now holds the interview
     "plugins/factory/skills/shape/SKILL.md": 60,
     "plugins/factory/skills/onboard/SKILL.md": 70,  # new in Phase 3 (D26), stated to the owner
-    "bin/fx": 392,  # owner 2026-11-27: raised from 220 to 340 (waiting list, pin check, ship), then to 345 (setup); 2026-11-28: to 375 (G6, Phase 1c); D27: to 385 (audit A4, B3, B4); D28: to 392 (audit C, Blocker answers)
+    "bin/fx": 410,  # owner 2026-11-27: raised from 220 to 340 (waiting list, pin check, ship), then to 345 (setup); 2026-11-28: to 375 (G6, Phase 1c); D27: to 385 (audit A4, B3, B4); D28: to 392 (audit C, Blocker answers); D30: to 410 (fx_flow wiring)
     "bin/fx.cmd": 1,
+    "bin/fx_flow.py": 260,  # new (D30): the queue, parallel sessions, conflict repair and slices
     "ci/gates.py": 215,  # D27: raised from 200 (audit A2, A3: tier history, acceptance lock)
     "ci/tier.py": 200,
     "ci/integrity.py": 200,
@@ -21,7 +22,7 @@ BUDGETS = {
     "metrics/report.py": 180,  # new in Phase 3 (D26), stated to the owner
 }
 CODE_DIRS = ("ci", "plugins/factory", "bin", "metrics", "user")
-LOCAL_MODULES = {"factory_lib", "gates", "tier", "integrity", "merger", "ledger"}
+LOCAL_MODULES = {"factory_lib", "gates", "tier", "integrity", "merger", "ledger", "fx_flow"}
 PILOT_NAMES = re.compile(r"livlyte|seif-livlyte|seifhamdy")
 
 

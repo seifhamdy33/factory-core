@@ -6,9 +6,11 @@ from pathlib import Path
 CORE = Path(__file__).resolve().parents[1]
 if sys.version_info < (3, 11):
     sys.exit(f"fx: needs Python 3.11 or newer (this is {sys.version.split()[0]}).\nNext: run fx with Python 3.11+")
-sys.path[:0] = [str(CORE / "plugins" / "factory" / "lib"), str(CORE / "ci")]
+sys.path[:0] = [str(CORE / "plugins" / "factory" / "lib"), str(CORE / "ci"), str(CORE / "bin")]
 import factory_lib as fl  # noqa: E402
-import gates, tier  # noqa: E402
+import fx_flow as flow, gates, tier  # noqa: E402
+
+flow.fx.g = globals()
 
 LABEL, PR_FIELDS = gates.LABEL, "number,url,state,headRefName,labels"
 
@@ -140,8 +142,11 @@ def cmd_shape(a):
     cfg, repo = ctx["cfg"], ctx["repo"]
     iss = gh_json("issue", "view", n, "-R", repo, "--json", "title,labels,body,author")
     owners = intake(repo, n, iss, cfg, "shape")
-    if "workspace" in cfg and "factory:parent" in {lb["name"] for lb in iss["labels"]}:
-        refuse(f"#{n} is a workspace parent: /factory:idea split it into slices", "fx shape <key>#<slice> for each slice")
+    if "factory:parent" in {lb["name"] for lb in iss["labels"]}:
+        refuse(f"#{n} is a workspace parent: /factory:idea split it into slices", "fx shape <key>#<slice> for each slice") \
+            if "workspace" in cfg else refuse(f"#{n} is a factory:parent issue", f"shape its slices: fx slices {a.ref}")
+    if not flow.start(ctx, n, getattr(a, "force", False)):  # the parallel cap and the overlap check (D30)
+        return 0
     main = main_root(ctx["root"])
     if not os.environ.get("FACTORY_NEXT"):  # A4: in Actions the checkout fetched it all, and keeps no credential
         run(["git", "fetch", "origin"], main)
@@ -255,6 +260,10 @@ def cmd_ship(a):
     print(url)
     print(f"Next: as {cfg['authority']['approver'] or 'the approver'}, review the spec on {url} and add label {LABEL}."
           if t >= 3 else "Next: wait for CI; fx lists the PR under Waiting on you.")
+    try:  # D30: a finished ship may free a slot for a queued issue
+        flow.advance(w["root"])
+    except Exception as e:  # noqa: BLE001 (the ship itself succeeded)
+        print(f"fx ship: fx advance failed afterwards: {type(e).__name__}: {e}", file=sys.stderr)
 
 def cmd_ledger(a):
     ctx = fl.repo_ctx(".")
@@ -290,7 +299,12 @@ def clean(w, n, url):  # archive the notes and packet, stop the sessions, remove
     run(["git", "branch", "-D", w["branch"]], main)  # only because GitHub says the PR is merged
     print(f"Cleaned #{n}: archived to {arch}; removed {w['root']} and branch {w['branch']}.")
 
-def collect(cwd="."):  # [{key, cfg, repo, wts: {issue: {path, state}}, prs}] in workspace order
+def entry(c, k=None):  # one repo: {key, cfg, repo, root, wts: {issue: {path, state}}, prs}
+    wts = {i: {"path": p, "state": fl.load_json(p / ".factory" / "work" / i / "state.json", {})} for i, p in worktrees(c).items()}
+    prs = gh_json("pr", "list", "-R", c["repo"], "--state", "all", "--limit", "100", "--json", PR_FIELDS) if c["repo"] else []
+    return {"key": k, "cfg": c["cfg"], "repo": c["repo"], "root": c["root"], "wts": wts, "prs": prs or []}
+
+def collect(cwd=".", more=False):  # every repo's entry() in workspace order; more: flow.enrich (queue, checks, positions)
     ctx = fl.repo_ctx(cwd)
     if not ctx or not ctx["cfg"]:
         refuse("not in a github.com repo, or a workspace with .factory/config.toml", "cd into one")
@@ -299,10 +313,8 @@ def collect(cwd="."):  # [{key, cfg, repo, wts: {issue: {path, state}}, prs}] in
     for k in (ws.get("order") or list(ws["repos"])) if ws else [None]:
         c = fl.repo_ctx(ctx["root"] / ws["repos"][k]["path"]) if k else ctx
         if c and c["cfg"]:
-            wts = {i: {"path": p, "state": fl.load_json(p / ".factory" / "work" / i / "state.json", {})}
-                   for i, p in worktrees(c).items()}
-            prs = gh_json("pr", "list", "-R", c["repo"], "--state", "all", "--limit", "100", "--json", PR_FIELDS) if c["repo"] else []
-            out.append({"key": k, "cfg": c["cfg"], "repo": c["repo"], "wts": wts, "prs": prs or []})
+            out.append(r := entry(c, k))
+            _ = more and flow.enrich(r)
     return out
 
 def ref_of(r, i):
@@ -334,7 +346,9 @@ def waiting(repos):  # the "Waiting on you" list; approver and order come from c
             par = st.get("parent")
             dep = r is not first and par and next((w["state"]["pr"] for w in first["wts"].values()
                                                    if w["state"].get("parent") == par and w["state"].get("pr") in first_open), None)
-            out.append(f"merge {first['key']} PR {dep} first: {p['url']}" if dep else f"review/merge: {p['url']}")
+            i = fl.parse_issue(r["cfg"]["branch"], p["headRefName"])
+            out.append(f"merge {first['key']} PR {dep} first: {p['url']}" if dep else flow.pr_line(r, p, st, ref_of(r, i)))
+        out += [f"queued: #{ref_of(r, e['issue'])} ({e['reason']})" for e in r.get("queued", [])]
         for i, w in sorted(r["wts"].items()):
             st, prog = w["state"], fl.notes_path({"root": Path(w["path"]), "issue": i})
             if str(st.get("ship", "")).startswith("failed:"):
@@ -354,16 +368,9 @@ def drift():  # SP1: the installed plugin is a cache copy, so core edits need `c
             return f"warning: the installed factory plugin ({inst}) differs from {src}.\nNext: claude plugin update factory@factory-core"
 
 def cmd_status(a):
-    repos = collect()
-    for r in repos if a.cmd is None else []:  # bare fx only: clean merged worktrees with a clean tree; dirty ones stay listed
-        merged = {p["url"] for p in r["prs"] if p["state"] == "MERGED"}
-        for i, w in list(r["wts"].items()):
-            if w["state"].get("pr") in merged and fl.git(w["path"], "status", "--porcelain") == "":
-                try:
-                    clean(fl.repo_ctx(w["path"]), i, w["state"]["pr"])
-                    del r["wts"][i]
-                except Refused as e:
-                    print(f"fx: could not clean {ref_of(r, i)}: {e}", file=sys.stderr)
+    if a.cmd is None:  # bare fx only: one advance pass (it cleans merged worktrees with a clean tree; dirty ones stay listed)
+        flow.advance()
+    repos = collect(more=True)
     print(table(repos) + "\n\nWaiting on you:" + ("".join(f"\n- {x}" for x in waiting(repos)) or " nothing"))
     if d := drift():
         print("\n" + d)
@@ -371,17 +378,18 @@ def cmd_status(a):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="fx", description="factory CLI (Phase 1, local only)")
     sub = p.add_subparsers(dest="cmd")
-    for name, pos, flags in (("status", [], []), ("shape", ["ref"], []), ("build", ["ref"], []), ("clean", ["ref"], []),
-                             ("verify", [], ["--fast", "--full"]), ("ship", ["id?"], [])):
+    for name, pos, flags in (("status", [], []), ("shape", ["ref"], ["--force"]), ("build", ["ref"], []), ("clean", ["ref"], []),
+                             ("verify", [], ["--fast", "--full"]), ("ship", ["id?"], []), ("advance", [], []), ("slices", ["ref"], [])):
         sp = sub.add_parser(name)
         for x in pos:
             sp.add_argument(x.rstrip("?"), nargs="?" if x.endswith("?") else None)
         for x in flags:
             sp.add_argument(x, action="store_true")
     sub.add_parser("ledger").add_argument("--pr", required=True)
+    sub.add_parser("watch").add_argument("--every", default="5m")
     a = p.parse_args(argv)
     try:
-        return globals()[f"cmd_{a.cmd or 'status'}"](a) or 0
+        return (globals().get(f"cmd_{a.cmd or 'status'}") or getattr(flow, f"cmd_{a.cmd}"))(a) or 0
     except Refused as e:
         print(f"fx {a.cmd or 'status'}: {e}", file=sys.stderr)
         return 1
