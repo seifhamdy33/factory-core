@@ -258,6 +258,11 @@ class Waiting(FlowTest):
         self.assertIn("Waiting on you:", out)
 
 
+IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
+         "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+
+@mock.patch.dict(os.environ, IDENT)  # the repair merges with plain git: an identity, as on a user's machine (not on CI)
 class Repair(FlowTest):
     U = "https://github.com/o/r/pull/12"
 
