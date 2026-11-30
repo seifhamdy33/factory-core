@@ -403,14 +403,21 @@ class WorkTest(FlowTest):
         return wt
 
     @contextlib.contextmanager
-    def claude(self, listing="[]"):  # `claude agents --json` only; everything else runs for real
-        real = subprocess.run
+    def claude(self, listing="[]"):  # no claude call runs for real (CI has none; here `claude stop` would reach real sessions)
+        real, self.stopped = subprocess.run, []
         def run(cmd, *a, **k):
-            if cmd[1:] != ["agents", "--json"]:
+            if Path(cmd[0]).stem.lower() != "claude":
                 return real(cmd, *a, **k)
+            if cmd[1] == "stop":
+                self.stopped.append(cmd[2])
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            self.assertEqual(cmd[1:], ["agents", "--json"])
             if isinstance(listing, Exception):
                 raise listing
-            return mock.Mock(returncode=0, stdout=listing, stderr="")
+            out = listing
+            if self.stopped:  # a stopped session leaves the plain list (only --all has it)
+                out = json.dumps([r for r in json.loads(listing[listing.index("["):]) if r.get("id") not in self.stopped])
+            return mock.Mock(returncode=0, stdout=out, stderr="")
         with mock.patch.object(flow.subprocess, "run", run):
             yield
 
@@ -1275,6 +1282,7 @@ class Advance(WorkTest):
         with mock.patch.object(fx, "ledger"):
             self.assertEqual(self.go("advance"), 0, self.err)
         self.assertEqual((late.exists(), done.exists(), behind.exists()), (True, False, False))
+        self.assertEqual(self.stopped, ["s4", "s5"])  # not the kept one's session
         self.assertEqual(sum("/compare/" in c for c in self.w.calls), 2)  # none for the plain case
         self.go("status")
         self.assertIn("- `fx clean 3`", self.out)
@@ -1322,9 +1330,9 @@ class Advance(WorkTest):
                 self.setup_main()
                 wt = self.merged(3)
                 fl.save_state(fl.repo_ctx(wt), phase="build", sessions=["s3"], ship=ship)
-                with mock.patch.object(fx, "ledger"), mock.patch.object(fx, "stop_sessions", create=True):
+                with mock.patch.object(fx, "ledger"):
                     self.assertEqual(self.go("advance", listing=agents(("s3", state))), 0, self.err)
-                self.assertEqual(wt.exists(), kept, self.out + self.err)
+                self.assertEqual((wt.exists(), self.stopped), (kept, [] if kept else ["s3"]), self.out + self.err)
 
     def inside(self, *argv):  # fx run in the merged worktree 3, with 7 queued
         self.setup_main()
