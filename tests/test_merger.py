@@ -140,6 +140,9 @@ class Merger(unittest.TestCase):
             ({"pr": {"body": "Closes #7"}, "extra": {"issues/7": {"labels": [], "body": "Slice 2 of 2\nDepends on #5\n"},
                                                      "issues/5": {"state": "open"}}}, "waits for #5 (open dependency)"),
             ({"pr": {"labels": [{"name": "factory:conflict"}]}}, "the `factory:conflict` label is on"),
+            ({"pr": {"body": "", "head": {"sha": HEAD, "ref": "f/7-thing", "repo": {"full_name": "o/r"}}},  # no `Closes`: the branch's issue
+              "extra": {"issues/7": {"labels": [], "body": "Depends on #6\n"}, "issues/6": {"state": "open"}}},
+             "waits for #6 (open dependency)"),
         ]
         for over, want in rows:
             with self.subTest(want=want):

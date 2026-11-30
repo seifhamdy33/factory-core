@@ -167,7 +167,7 @@ a file with a lower-numbered open one (`waits for #12 (overlap: src/api.py)`), s
   base so its checks rerun; `fx` shows its `merge queue` position. A `Depends on #m` line in the issue holds a PR
   until #m is closed.
 - A PR that no longer merges cleanly gets `factory:conflict` and a Blocker. `fx advance` merges the base in its
-  worktree: a clean merge ships again; a real conflict starts one repair session (`max_rebuilds`). If you have
+  worktree: a clean merge ships again; a conflict or a red verify starts one repair session (`max_rebuilds`). If you have
   uncommitted changes there, `fx` says `conflict: commit or stash in <path>` and waits for you.
 - A PR whose CI is red shows `CI red: fx build <n>` under Waiting on you.
 

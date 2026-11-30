@@ -750,3 +750,244 @@ class Watch(FlowTest):
         self.setup_main()
         code, _, err, _ = self.fx_in(self.main, FakeRun({}), "watch", "--every", "soon")
         self.assertIn("bad --every 'soon'\nNext: use e.g. 5m, 90s or 1h", err)
+
+
+class Failing(FakeRun):
+    """FakeRun where chosen calls fail, and pushes go to a real bare remote if given (so a stale branch is rejected)."""
+
+    def __init__(self, gh=None, fail=(), bare=None):
+        super().__init__(gh)
+        self.fail, self.bare = fail, bare
+
+    def __call__(self, cmd, cwd=None, env=None):
+        line = " ".join(str(c) for c in cmd)
+        if any(f in line for f in self.fail):
+            raise fx.Refused("gh: HTTP 504\nNext: rerun")
+        if self.bare and line.startswith("git push"):
+            return FakeRun.real(["git", "push", str(self.bare), "f/7-thing"], cwd)
+        return super().__call__(cmd, cwd, env)
+
+
+class RealFailures(FlowTest):
+    """What the other fakes hide: a launch that fails, a rejected push, one failing call, forks, Actions, another pass."""
+    BOOM = fx.Refused("claude --bg did not start: x\nNext: rerun")
+
+    def go(self, cwd, fake, *argv, launch=None, verify=None):
+        with contextlib.ExitStack() as st, contextlib.chdir(cwd):
+            st.enter_context(mock.patch.object(fx, "run", fake))
+            started = st.enter_context(mock.patch.object(fx, "launch", side_effect=launch, return_value=0))
+            if verify:
+                st.enter_context(mock.patch.object(fl, "run_verify", return_value=verify))
+            code, out, err = tfx.call(*argv)
+        return code, out, err, started
+
+    def put(self, *ns):
+        flow.save_queue({"root": self.main}, [{"issue": str(n), "phase": "shape", "reason": "x", "queued_at": "t", "force": False}
+                                              for n in ns])
+
+    @contextlib.contextmanager
+    def other_pass(self):  # another fx process holds the machine lock
+        (d := fl.home() / "locks").mkdir(parents=True, exist_ok=True)
+        fd = fl._try_lock(d / "advance.lock")
+        try:
+            yield
+        finally:
+            fl._lk(fd, False)
+            os.close(fd)
+
+    def test_AStartWhoseLaunchFailedIsRetried(self):  # the worktree exists by then; it must not count as started
+        self.setup_main()
+        self.put(7)
+        fake = FakeRun({"gh issue view": issue(7)})
+        self.go(self.main, fake, "advance", launch=self.BOOM)
+        self.assertIn("start refused", self.queue()[0]["reason"])
+        self.go(self.main, fake, "advance")[3].assert_called_once()
+        self.assertEqual(self.queue(), [])
+
+    def test_OverlappingIssuesNeverStartInOnePass(self):
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 4\n')
+        self.put(5, 6)
+        fake = FakeRun({f"gh issue view {n}": issue(n, ["README.md"]) for n in (5, 6)})
+        self.assertEqual([c.args[1] for c in self.go(self.main, fake, "advance")[3].call_args_list], ["/factory:shape 5"])
+        self.assertEqual([(e["issue"], e["reason"]) for e in self.queue()], [("6", "waits for #5 (overlap: README.md)")])
+
+    def test_AClosedIssueHoldsNothing(self):
+        self.setup_main()
+        self.add_wt(3, changes={"README.md": "z\n"})
+        fake = FakeRun({"gh issue view 3": issue(3, ["README.md"], state="CLOSED"), "gh issue view": issue(7, ["README.md"])})
+        self.go(self.main, fake, "shape", "7")[3].assert_called_once()
+
+    def test_AnOpenPrElsewhereIsNotStartedAgain(self):  # another machine shipped it: no worktree here
+        self.setup_main()
+        self.put(7)
+        fake = FakeRun({"gh pr list": [pr(40, "f/7-thing", repo="r")], "gh issue view": issue(7)})
+        self.go(self.main, fake, "advance")[3].assert_not_called()
+        self.assertEqual(self.queue(), [])
+
+    def test_ForkPrsAreNotFactoryPrs(self):  # a stranger's branch named like ours
+        self.setup_main()
+        fork = pr(40, "f/4-other", repo="r") | {"isCrossRepository": True}
+        opn = {"number": 40, "url": fork["url"], "headRefName": "f/4-other", "body": "", "isDraft": False, "isCrossRepository": True,
+               "mergeStateStatus": "CLEAN", "statusCheckRollup": []}
+        fake = FakeRun({"gh pr list -R o/r --state open": [opn], "gh pr list": [fork], "gh pr diff 40": "textkit/words.py\n",
+                        "gh issue view 4": issue(4), "gh issue view": issue(7, ["textkit/*.py"])})
+        self.go(self.main, fake, "shape", "7")[3].assert_called_once()
+        with mock.patch.object(fx, "run", fake), contextlib.chdir(self.main):
+            r = fx.collect(more=True)[0]
+        self.assertEqual((r["prs"], r["queue_pos"]), ([], {}))
+
+    def test_StatusSurvivesAFailingChecksCall(self):  # GitHub times it out about 1 time in 5
+        self.setup_main()
+        self.put(9)
+        for argv in ((), ("status",)):
+            fake = Failing({"gh issue view": issue(9, state="OPEN")}, fail=("statusCheckRollup",))
+            with mock.patch.object(flow, "start_queued"):
+                code, out, err, _ = self.go(self.main, fake, *argv)
+            self.assertEqual(code, 0, err)
+            self.assertIn("- queued: #9 (x)", out)
+            self.assertIn("checks and queue positions are missing: gh: HTTP 504", err)
+
+    def test_ActionsShapesAtOnceAndNeverAdvances(self):  # FACTORY_NEXT: the runner's queue and branch are thrown away
+        self.setup_main()
+        fake = FakeRun({"gh pr list": [pr(40, "f/4-other", repo="r")], "gh pr diff 40": "textkit/words.py\n",
+                        "gh issue view 4": issue(4), "gh issue view": issue(7, ["textkit/*.py"])})
+        with mock.patch.dict(os.environ, {"FACTORY_NEXT": str(self.tmp / "next"), "FACTORY_OWNER": "owner"}):
+            self.go(self.main, fake, "shape", "7")[3].assert_called_once()
+            self.put(8)
+            git(self.main, "checkout", "-q", "-b", "f/99-build")
+            self.go(self.main, FakeRun({"gh issue view": issue(8)}), "advance")[3].assert_not_called()
+        self.assertEqual(fl.git(self.main, "branch", "--show-current"), "f/99-build")
+        self.assertEqual(len(self.queue()), 1)
+
+    def test_StartsAndFilingWaitForTheMachineLock(self):
+        self.setup_main()
+        fake = FakeRun({"gh issue view": issue(7)})
+        with mock.patch.object(flow, "LOCK_WAIT", 0), self.other_pass():
+            for argv in (("shape", "7"), ("shape", "7", "--force"), ("slices", "7")):
+                code, _, err, launch = self.go(self.main, fake, *argv)
+                launch.assert_not_called()
+                self.assertNotEqual(code, 0)
+                self.assertIn("another fx advance is running", err)
+        self.assertFalse(fake.has("gh", "issue", "create"))
+        self.go(self.main, fake, "shape", "7")[3].assert_called_once()
+
+    def test_WorkspaceQueuedLineIsAUsableRef(self):
+        r = repo_entry("api", []) | {"queued": [{"issue": "5", "reason": "x"}]}
+        self.assertIn("queued: api#5 (x)", fx.waiting([r]))
+
+    def test_WatchRefusesABusyLoop(self):
+        self.setup_main()
+        with mock.patch.object(flow, "advance", side_effect=KeyboardInterrupt):
+            code, _, err, _ = self.go(self.main, FakeRun(), "watch", "--every", "0")
+        self.assertNotEqual(code, 0)
+        self.assertIn("bad --every '0'", err)
+
+
+@mock.patch.dict(os.environ, IDENT)
+class RealRepairs(FlowTest):
+    BOOM, go = RealFailures.BOOM, RealFailures.go
+    U, setup_pr, move_base, state = Repair.U, Repair.setup_pr, Repair.move_base, Repair.state
+
+    def test_DirtyLineGoesOnceShipped(self):
+        main, wt = self.setup_pr()
+        self.move_base("README.md", "m\n")
+        write(wt / "src" / "app.py", "x = 8\n")
+        self.go(main, self.fake, "advance")
+        self.assertTrue(self.state(wt)["conflict_dirty"])
+        git(wt, "commit", "-qam", "w")
+        with mock.patch.object(flow, "advance"):
+            self.go(wt, self.fake, "ship", "7", verify=self.OK)
+        self.assertFalse(self.state(wt).get("conflict_dirty"))
+
+    def test_DirtyLineNeedsAConflictOrRed(self):  # e.g. the owner resolved it on GitHub
+        st = {"conflict_dirty": "/w/7", "branch": "f/7-x"}
+        r = repo_entry(None, [pr(7, "f/7-x")], {"7": {"path": ".", "state": st}})
+        self.assertIn("review/merge: ", flow.pr_line(r, r["prs"][0], st, "7"))
+
+    def test_AConflictAfterTheAppsUpdateShips(self):  # origin/<branch> holds the App's merge commit; local doesn't
+        main, wt = self.setup_pr()
+        git(self.tmp, "init", "-q", "--bare", str(bare := self.tmp / "bare.git"))
+        self.move_base("README.md", "one\n")
+        upd = self.tmp / "upd"
+        git(main, "worktree", "add", "-q", "--detach", str(upd), "f/7-thing")
+        git(upd, "merge", "-q", "--no-edit", "main")
+        head = fl.git(upd, "rev-parse", "HEAD")
+        git(main, "push", "-q", str(bare), f"{head}:refs/heads/f/7-thing")
+        git(main, "update-ref", "refs/remotes/origin/f/7-thing", head)
+        self.move_base("README.md", "two\n")
+        code, _, err, _ = self.go(main, Failing(self.fake.gh, bare=bare), "advance", verify=self.OK)
+        self.assertEqual((code, self.state(wt)["ship"]), (0, "ok"), err)
+
+    def test_AFailedRepairLaunchCostsNothing(self):
+        main, wt = self.setup_pr()
+        base, head = self.move_base("src/app.py", "x = 99\n"), fl.git(wt, "rev-parse", "HEAD")
+        with mock.patch.object(flow, "start_queued") as later:
+            code, _, err, _ = self.go(main, self.fake, "advance", launch=self.BOOM)
+        self.assertEqual(code, 0, err)
+        later.assert_called_once()  # the rest of the pass still runs
+        self.assertFalse(self.state(wt).get("rebuilds"))
+        self.assertEqual((fl.git(wt, "rev-parse", "HEAD"), fl.git(wt, "status", "--porcelain", "-uno")), (head, ""))
+        self.go(main, self.fake, "advance")[3].assert_called_once()
+        self.assertEqual(self.state(wt)["rebuilds"], {base: 1})
+
+    def test_AFailedLaunchAfterARedUpdateIsRetried(self):  # the fast-forward is undone, so the trigger still holds
+        main, wt = self.setup_pr(labels=(), rollup=[{"name": "test", "conclusion": "FAILURE"}])
+        self.move_base("README.md", "# moved\n")
+        upd = self.tmp / "upd"
+        git(main, "worktree", "add", "-q", "--detach", str(upd), "f/7-thing")
+        git(upd, "merge", "-q", "--no-edit", "main")
+        git(main, "update-ref", "refs/remotes/origin/f/7-thing", fl.git(upd, "rev-parse", "HEAD"))
+        self.go(main, self.fake, "advance", launch=self.BOOM)
+        self.go(main, self.fake, "advance")[3].assert_called_once()
+
+    def test_ACleanMergeThatFailsVerifyGetsABuild(self):  # owner 2026-11-30: red checks, as the spec says
+        main, wt = self.setup_pr()
+        base = self.move_base("README.md", "m\n")
+        red = self.OK | {"ok": False, "failed": ["unit"], "reason": "fail"}
+        launch = self.go(main, self.fake, "advance", verify=red)[3]
+        launch.assert_called_once()
+        self.assertIn("(conflicted files: none; failing checks: unit)", launch.call_args.args[1])
+        self.assertEqual(self.state(wt)["rebuilds"], {base: 1})
+
+    def test_AFailedLaunchAfterARedVerifyIsRetried(self):
+        main, wt = self.setup_pr()
+        base = self.move_base("README.md", "m\n")
+        red = self.OK | {"ok": False, "failed": ["unit"], "reason": "fail"}
+        self.go(main, self.fake, "advance", launch=self.BOOM, verify=red)
+        self.assertFalse(self.state(wt).get("rebuilds"))
+        self.go(main, self.fake, "advance", verify=red)[3].assert_called_once()
+        self.assertEqual(self.state(wt)["rebuilds"], {base: 1})
+
+    def test_AShipThatFailsToPushGetsNoBuild(self):  # nothing for a session to fix
+        main, wt = self.setup_pr()
+        self.move_base("README.md", "m\n")
+        self.go(main, Failing(self.fake.gh, fail=("git push",)), "advance", verify=self.OK)[3].assert_not_called()
+        self.assertEqual(self.state(wt)["ship"], "failed:push")
+
+    def test_TheFallbackCountsARepairSession(self):
+        main, wt = self.setup_pr()
+        self.move_base("src/app.py", "x = 99\n")
+        self.go(main, self.fake, "advance")[3].assert_called_once()
+        fl.save_state(fl.repo_ctx(wt), sessions=["5fc4e1fc"])
+        with self.claude("not json"):
+            self.assertEqual(flow.running({"wts": {"7": {"path": wt, "state": self.state(wt)}}}), {"7"})
+
+
+class RealSlices(FlowTest):
+    parent_wt, sim = Slices.parent_wt, Slices.sim
+
+    def test_UnpushedParentCommitsAreKept(self):  # owner 2026-11-30: filing never deletes an unpushed spec commit
+        wt = self.parent_wt()
+        git(wt, "commit", "-q", "--allow-empty", "-m", "spec")
+        gh = self.sim()
+        with mock.patch.object(flow, "advance"):
+            code, _, err, _ = self.fx_in(self.main, gh, "slices", "10")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(wt.exists())
+        self.assertIn("kept #10's worktree: it has unpushed commits", err)
+        gh.issues[11]["body"] += BLOCK.format(n=11, scope='["README.md"]')  # shaped: it shares files with the kept parent
+        with mock.patch.object(fx, "run", gh), contextlib.chdir(self.main):
+            r = fx.collect()[0]
+            self.assertIsNone(flow.overlap(r, 11))  # nor does it hold its own slices
+            gh.issues[10]["labels"] = []
+            self.assertEqual(flow.overlap(r, 11), (10, "README.md"))  # the label is why: else it would

@@ -12,7 +12,7 @@ import fx_flow as flow, gates, tier  # noqa: E402
 
 flow.fx.g = globals()
 
-LABEL, PR_FIELDS = gates.LABEL, "number,url,state,headRefName,labels"
+LABEL, PR_FIELDS = gates.LABEL, "number,url,state,headRefName,labels,isCrossRepository"
 
 class Refused(Exception):
     pass
@@ -138,6 +138,10 @@ def answers(w, n, owners):  # audit C: the owner's comments after the first `## 
                                                   if q and i > q[0] and i not in q and c[0].lower() in owners), "utf-8")
 
 def cmd_shape(a):
+    with flow.lock(f"rerun fx shape {a.ref}"):  # D30: one start at a time
+        return shape(a)
+
+def shape(a):
     ctx, n, _ = resolve(a.ref)
     cfg, repo = ctx["cfg"], ctx["repo"]
     iss = gh_json("issue", "view", n, "-R", repo, "--json", "title,labels,body,author")
@@ -145,8 +149,6 @@ def cmd_shape(a):
     if "factory:parent" in {lb["name"] for lb in iss["labels"]}:
         refuse(f"#{n} is a workspace parent: /factory:idea split it into slices", "fx shape <key>#<slice> for each slice") \
             if "workspace" in cfg else refuse(f"#{n} is a factory:parent issue", f"shape its slices: fx slices {a.ref}")
-    if not flow.start(ctx, n, getattr(a, "force", False)):  # the parallel cap and the overlap check (D30)
-        return 0
     main = main_root(ctx["root"])
     if not os.environ.get("FACTORY_NEXT"):  # A4: in Actions the checkout fetched it all, and keeps no credential
         run(["git", "fetch", "origin"], main)
@@ -154,6 +156,8 @@ def cmd_shape(a):
         fl.git(main, "remote", "set-head", "origin", "--auto")
         if not fl.git(main, "rev-parse", "--verify", "--quiet", "origin/HEAD"):
             refuse(f"{repo} has no default branch yet (an empty repo)", f"push a first commit, then fx shape {a.ref}")
+    if not flow.start(ctx, n, getattr(a, "force", False)):  # D30: the parallel cap, and overlap against the fetched base
+        return 0
     if fl.git(main, "check-ignore", "-q", ".factory/work/x") is None:  # no gitignore covers the work dir
         ex = Path(fl.git(main, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "info" / "exclude"
         ex.parent.mkdir(exist_ok=True)
@@ -258,7 +262,7 @@ def cmd_ship(a):
     except Refused:
         fl.save_state(w, ship=f"failed:{stage}")
         raise
-    fl.save_state(w, pr=url, ship="ok")
+    fl.save_state(w, pr=url, ship="ok", conflict_dirty=None)
     ledger(w, url)
     print(url)
     print(f"Next: as {cfg['authority']['approver'] or 'the approver'}, review the spec on {url} and add label {LABEL}."
@@ -308,7 +312,8 @@ def clean(w, n, url):  # archive the notes and packet, stop the sessions, remove
 def entry(c, k=None):  # one repo: {key, cfg, repo, root, wts: {issue: {path, state}}, prs}
     wts = {i: {"path": p, "state": fl.load_json(p / ".factory" / "work" / i / "state.json", {})} for i, p in worktrees(c).items()}
     prs = gh_json("pr", "list", "-R", c["repo"], "--state", "all", "--limit", "100", "--json", PR_FIELDS) if c["repo"] else []
-    return {"key": k, "cfg": c["cfg"], "repo": c["repo"], "root": c["root"], "wts": wts, "prs": prs or []}
+    return {"key": k, "cfg": c["cfg"], "repo": c["repo"], "root": c["root"], "wts": wts,
+            "prs": [p for p in prs or [] if not p.get("isCrossRepository")]}  # a fork's PR is not a factory PR
 
 def collect(cwd=".", more=False):  # every repo's entry() in workspace order; more: flow.enrich (queue, checks, positions)
     ctx = fl.repo_ctx(cwd)
@@ -354,7 +359,7 @@ def waiting(repos):  # the "Waiting on you" list; approver and order come from c
                                                    if w["state"].get("parent") == par and w["state"].get("pr") in first_open), None)
             i = fl.parse_issue(r["cfg"]["branch"], p["headRefName"])
             out.append(f"merge {first['key']} PR {dep} first: {p['url']}" if dep else flow.pr_line(r, p, st, ref_of(r, i)))
-        out += [f"queued: #{ref_of(r, e['issue'])} ({e['reason']})" for e in r.get("queued", [])]
+        out += [f"queued: {r['key'] or ''}#{e['issue']} ({e['reason']})" for e in r.get("queued", [])]
         for i, w in sorted(r["wts"].items()):
             st, prog = w["state"], fl.notes_path({"root": Path(w["path"]), "issue": i})
             if str(st.get("ship", "")).startswith("failed:"):

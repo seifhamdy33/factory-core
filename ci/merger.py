@@ -70,7 +70,7 @@ def decide(api, n, owner):
         why.append(f"author {login} is not an agent identity ({', '.join(agents)})")
     if "hold" in (labels := {lb["name"] for lb in pr.get("labels", [])}):
         why.append("the `hold` label is on")
-    if waits := open_deps(api, (api.get(f"issues/{i}") or {}).get("body") if (i := gates.issue_of(pr)) else None):
+    if waits := open_deps(api, (api.get(f"issues/{i}") or {}).get("body") if (i := gates.issue_of(pr) or fl.parse_issue(cfg["branch"], pr["head"]["ref"])) else None):
         why.append(f"waits for {', '.join(f'#{d}' for d in waits)} (open dependency)")
     if CONFLICT in labels:
         why.append(f"the `{CONFLICT}` label is on")
