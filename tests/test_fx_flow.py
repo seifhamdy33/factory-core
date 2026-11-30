@@ -1181,10 +1181,11 @@ class Advance(WorkTest):
         self.assertLess(c.index("git fetch origin"), next(i for i, x in enumerate(c) if x.startswith("gh issue view")))
         self.assertEqual(sum(x.startswith("gh pr list") for x in c), 2, c)  # the pass decided: the start doesn't decide again
 
-    def test_AnIdleRepoCostsOneCall(self):  # a watch pass with nothing queued
+    def test_AnIdleRepoCostsTwoCalls(self):  # a watch pass with nothing queued: the PRs, and the open parents
         self.setup_main()
         self.go("advance")
-        self.assertEqual(len(self.w.calls), 1, self.w.calls)
+        self.assertEqual([c.split(" --")[0] for c in self.w.calls],
+                         ["gh pr list -R o/r", "gh api repos/o/r/issues?labels=factory:parent&state=open&per_page=100"])
 
     def test_CleansMergedWorktrees(self):  # the step bare fx had
         self.setup_main()
@@ -2606,3 +2607,648 @@ class ShipHead(FlowTest):
                     self.assertIn("the branch got commits while verify ran", err)
                     self.assertEqual(fl.repo_ctx(wt)["state"]["ship"], "failed:head")  # not NOT_RED: no pass ships it
                     self.assertNotIn("failed:head", flow.NOT_RED)
+
+
+class SliceWork(Work):
+    """GitHub's issues as state: comments, labels, events, sub-issues. `author`: who this machine's gh is."""
+
+    def __init__(self):
+        super().__init__()
+        self.comments, self.events, self.subs, self.next, self.cid = {}, {}, [], 100, 1
+        self.labels, self.edits, self.fail = set(), "", {}  # fail: {pattern: how many times}
+
+    def say(self, n, login, body):
+        self.comments.setdefault(str(n), []).append({"id": (cid := self.cid), "login": login, "body": body, "at": f"2026-01-01T00:{self.cid:02d}:00Z"})
+        self.cid += 1
+        return cid
+
+    def view(self, n):
+        iss = self.issues["o/r", str(n)]
+        return {"number": int(n), "title": iss["title"], "body": iss["body"], "state": iss["state"].lower(), "labels": iss["labels"], "user": iss["author"]}
+
+    def __call__(self, cmd, cwd=None, env=None):
+        c = [str(x) for x in cmd]
+        if any(not isinstance(x, (str, int, Path)) for x in cmd):
+            raise AssertionError(cmd)
+        for pat, k in self.fail.items():
+            if k and re.search(pat, " ".join(c), re.S):
+                self.fail[pat] -= 1
+                self.calls.append(" ".join(c))
+                fx.refuse(f"`{' '.join(c[:3])}` failed: HTTP 504", "rerun")
+        val = lambda k: next((x[len(k) + 1:] for x in c if x.startswith(f"{k}=")), None)  # noqa: E731
+        opt = lambda o: c[c.index(o) + 1]  # noqa: E731
+        path = next((x for x in c[2:] if x.startswith("repos/o/r/")), "")[len("repos/o/r/"):]
+        got = None
+        if c[0] != "gh":
+            return super().__call__(cmd, cwd, env)
+        if c[1:3] == ["issue", "create"]:
+            n, self.next = self.next, self.next + 1
+            self.issue(n, title=opt("--title"), labels=[{"name": opt("--label")}], body=opt("--body"))
+            got = f"https://github.com/o/r/issues/{n}"
+        elif c[1:3] == ["issue", "comment"]:
+            self.say(c[3], "owner", opt("--body"))
+            got = ""
+        elif c[1:3] == ["issue", "close"]:
+            self.issues["o/r", c[3]]["state"] = "CLOSED"
+            got = ""
+        elif m := re.fullmatch(r"issues/(\d+)/comments", path):
+            if val("body") is not None:
+                got = json.dumps({"id": self.say(m[1], "owner", val("body"))})
+            else:
+                rows = self.comments.get(m[1], [])
+                got = "\n".join(x["body"] if opt("--jq") == ".[].body" else json.dumps([x["id"], x["login"], x["body"], x["at"]]) for x in rows)
+        elif m := re.fullmatch(r"issues/comments/(\d+)", path):
+            next(x for xs in self.comments.values() for x in xs if x["id"] == int(m[1]))["body"] = val("body")
+            got = ""
+        elif m := re.fullmatch(r"issues/(\d+)/labels", path):
+            if (lb := {"name": val("labels[]")}) not in self.issues["o/r", m[1]]["labels"]:
+                self.issues["o/r", m[1]]["labels"].append(lb)
+            got = ""
+        elif m := re.fullmatch(r"issues/(\d+)/events", path):
+            name = re.search(r'label.name == "([\w-]+)"', opt("--jq"))[1]
+            rows = [e for e in self.events.get(m[1], []) if e[1] == name]
+            got = "\n".join(f"{e[0]} {e[2]}" if "created_at" in opt("--jq") else e[0] for e in rows)
+        elif c[1:3] == ["api", "graphql"]:
+            got = self.edits
+        elif m := re.fullmatch(r"issues/(\d+)/sub_issues", path):
+            sid = val("sub_issue_id")
+            if sid in self.subs:
+                fx.refuse("`gh api` failed: HTTP 422: duplicate sub-issues", "fix")
+            self.subs.append(sid)
+            got = ""
+        elif m := re.fullmatch(r"issues/(\d+)", path):
+            if val("body") is not None:
+                self.issues["o/r", m[1]]["body"] = val("body")
+                got = ""
+            else:
+                got = f"9{m[1]}"
+        elif path.startswith("issues?labels=factory:parent&state=open"):
+            got = json.dumps([self.view(n) for (_, n), i in self.issues.items() if i["state"] == "OPEN" and {"name": "factory:parent"} in i["labels"]])
+        elif m := re.match(r"issues\?state=all&creator=(\w+)&per_page=100", path):
+            assert "--paginate" in c, c
+            got = "\n".join(json.dumps([int(n), i["body"]]) for (_, n), i in self.issues.items()
+                            if i["author"]["login"] == m[1] and i["body"].startswith(opt("--jq").split('"')[3]))
+        elif c[1:3] == ["label", "create"]:
+            if c[3] in self.labels or "--force" in c:
+                fx.refuse(f"`gh label create` failed: label with name {c[3]} already exists", "fix")
+            self.labels.add(c[3])
+            got = ""
+        if got is None:
+            return super().__call__(cmd, cwd, env)
+        self.calls.append(" ".join(c))
+        return got
+
+
+LIST = "1. [T1] words: count words\n2. [T1] chars: count chars\n3. [T1] longest: longest word\n"
+
+class Slices(WorkTest):  # item 11
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("FACTORY_PHASE", None)
+        self.w = SliceWork()
+
+    def spec(self, text=LIST):
+        return f"Stats.\n\n<!-- factory:spec -->\n+++\nscope = [\"a\"]\n+++\n## Slices\n{text}\n## Risks\nx\n<!-- /factory:spec -->\n"
+
+    def scene(self, text=LIST, reply="ok", wt=True, cfg="", **iss):
+        self.setup_main(f'project = "demo"\n[authority]\napprover = "boss"\n{cfg}')
+        self.w.issue(7, title="Stats", body=self.spec(text), **iss)
+        if wt:
+            self.wt = self.add_wt(7, phase="shape", sessions=["s7"])
+        self.w.say(7, "owner", "## Blocker\nApprove the slices.")
+        if reply:
+            self.w.say(7, "owner", reply)
+
+    def step(self, **k):
+        return self.go("advance", listing=k.pop("listing", agents(("s7", "blocked"))), **k)
+
+    def marker(self, n=7):
+        m = [x for x in self.w.comments[str(n)] if x["body"].startswith(flow.MARK)]
+        self.assertEqual(len(m), 1, m)
+        return json.loads(m[0]["body"][len(flow.MARK):-4])
+
+    def blockers(self, n=7):
+        return [x["body"].split("\n")[1] for x in self.w.comments[str(n)] if x["body"].startswith("## Blocker")][1:]
+
+    def filed(self):
+        return sorted(int(n) for (_, n), i in self.w.issues.items() if i["body"].startswith("Parent: #7\n"))
+
+    def done(self, n, tier=1):  # slice n's PR merged: its issue closes
+        self.w.pr(n + 1000, f"f/{n}-thing", state="MERGED", labels=[{"name": f"tier:T{tier}"}])
+        self.w.issues["o/r", str(n)]["state"] = "CLOSED"
+        flow.save_queue({"root": self.main}, [e for e in flow.load_queue({"root": self.main}) if str(e["issue"]) != str(n)])
+        wts = fx.worktrees(fl.repo_ctx(self.main))
+        if str(n) in wts:
+            git(self.main, "worktree", "remove", "--force", str(wts[str(n)]))
+
+    def test_Parse(self):
+        bad = self.spec("1. [T1] a: b\n\n<!-- one line per slice -->\n2. [T9] c: d\nthree\n")
+        self.assertEqual(flow.slice_list(bad), ([["1", "a", "b"]], ["2. [T9] c: d", "three"]))
+        self.assertEqual(flow.slice_list(self.spec("1. [T2] a: b: c\n").replace("\n", "\r\n")), ([["2", "a", "b: c"]], []))
+        for none in ("", None, "## Slices (multi-day work only)\n1. [T1] a: b\n", "text\n"):
+            self.assertEqual(flow.slice_list(none), ([], []))
+
+    def test_AReplyFilesThemOnceAndStartsTheFirst(self):
+        self.scene()
+        self.assertEqual(self.step(), 0, self.err)
+        self.assertEqual(self.filed(), [100, 101, 102])
+        self.began(100)
+        i = [self.w.issues["o/r", str(n)] for n in self.filed()]
+        self.assertEqual(i[0]["title"], "Stats: words")
+        self.assertEqual(i[0]["body"], "Parent: #7\nSlice 1 of 3\nDone when: count words\n")
+        self.assertEqual(i[1]["body"], "Parent: #7\nSlice 2 of 3\nDepends on #100\nDone when: count chars\n")
+        self.assertEqual(i[2]["labels"], [{"name": "tier:T1"}])
+        self.assertEqual(self.w.subs, ["9100", "9101", "9102"])
+        self.assertIn({"name": "factory:parent"}, self.w.issues["o/r", "7"]["labels"])
+        self.assertIn("- [ ] #100 Stats: words\n- [ ] #101", self.w.issues["o/r", "7"]["body"])
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(self.stopped, ["s7"])
+        self.assertEqual(self.marker()["slices"], [100, 101, 102])
+        for _ in range(2):
+            self.assertEqual(self.step(), 0, self.err)
+            self.assertEqual((self.filed(), self.started), ([100, 101, 102], []))
+        self.assertEqual(self.marker()["auto"], 1)
+
+    def test_NoReplyOrTheWrongOneFilesNothing(self):
+        for who, reply in ((None, None), ("stranger", "ok"), ("owner", "## Blocker\nmore"), ("factory[bot]", "ok")):
+            with self.subTest(who=who, reply=reply):
+                self.fresh()
+                self.scene(reply=None)
+                if who:
+                    self.w.say(7, who, reply)
+                self.step()
+                self.assertEqual((self.filed(), self.started), ([], []))
+
+    def test_AReplyToAnOlderQuestionIsNoApproval(self):  # the shape's first Blocker asked something else; the list came later
+        self.scene(reply=None)
+        self.w.comments["7"] = []
+        self.w.say(7, "owner", "## Blocker\nWhich encoding?")
+        self.w.say(7, "boss", "utf-8")
+        self.step()
+        self.assertEqual(self.filed(), [])
+
+    def test_OnlyAYesApproves(self):  # owner 2b: by its first word; the last reply decides
+        for says, yes in ((["ok"], 1), (["OK, go ahead"], 1), (["Yes."], 1), (["go"], 1), (["approve"], 1), (["**Approved**"], 1), (["\n ok\n"], 1),
+                          (["no, split slice 2"], 0), (["not ok"], 0), (["okra"], 0), (["going to look"], 0), (["looks good"], 0), (["> ok?\nno"], 0),
+                          (["ok", "wait, no"], 0), (["no", "ok now"], 1), ([""], 0)):
+            with self.subTest(says):
+                self.fresh()
+                self.scene(reply=None)
+                for x in says:
+                    self.w.say(7, "owner", x)
+                self.step()
+                self.assertEqual(len(self.filed()), 3 * yes, self.err)
+                if not yes:
+                    self.assertIn("the slices of #7 wait for approval: reply `ok` to its Blocker, as boss or owner", self.out)
+
+    def test_AnyReplyGoesOnAfterAStop(self):  # 2b is about the list only
+        self.scene(cfg="max_auto_slices = 1\n")
+        self.step()
+        self.done(100)
+        self.step()
+        self.w.say(7, "owner", "sure")
+        self.step()
+        self.began(101)
+
+    def test_TheApproversReplyCounts(self):
+        self.scene(reply=None)
+        self.w.say(7, "Boss", "go")
+        self.step()
+        self.assertEqual(len(self.filed()), 3)
+
+    def test_AT2SliceNeedsTheLabelFromTheOwner(self):
+        for who, on, n in ((None, False, 0), ("stranger", True, 0), ("owner", False, 0), ("boss", True, 2)):
+            with self.subTest(who=who, on=on):
+                self.fresh()
+                self.scene("1. [T1] a: b\n2. [T2] c: d\n", labels=[{"name": "slices-approved"}] if on else [])
+                self.w.events["7"] = [(who, "slices-approved", "2026-02-01T00:00:00Z")] if who else []
+                self.step()
+                self.assertEqual(len(self.filed()), n, self.err)
+
+    def test_AT2ParentsListIsItsSpecFile(self):
+        self.scene()
+        self.w.issues["o/r", "7"]["body"] = "no list here"
+        write(self.wt / "docs" / "specs" / "7-x.md", "+++\nid = 7\ntier = 2\n+++\n## Slices\n1. [T1] a: b\n")
+        self.step()
+        self.assertEqual(len(self.filed()), 1, self.err)
+
+    def test_AStrangersEditAfterTheReplyFilesNothing(self):  # finding 9: intake
+        self.scene(author={"login": "stranger"}, labels=[{"name": "ready"}])
+        self.w.events["7"] = [("owner", "ready", "2026-01-01T00:00:00Z")]
+        self.w.edits = "stranger 2026-01-02T00:00:00Z"
+        self.step()
+        self.assertEqual((self.filed(), self.started), ([], []))
+        self.assertIn("edited by stranger", self.err)
+        self.w.edits = "stranger 2025-12-31T00:00:00Z"
+        self.step()
+        self.assertEqual(len(self.filed()), 3, self.err)
+
+    def test_AFailureAnywhereFilesNothingTwice(self):  # findings 11 and 12: any machine resumes it, the worktree may be gone
+        for pat in (r"issues/7/comments -f body", r"issues/7/labels", r"label create", r"issue create .*chars", r"issues/101 --jq", r"sub_issues",
+                    r"issues/comments/\d+ -X PATCH"):
+            for wt in (True, False):
+                with self.subTest(pat=pat, wt=wt):
+                    self.fresh()
+                    self.scene()
+                    self.w.fail = {pat: 1}
+                    self.step()
+                    self.assertFalse(any(self.w.fail.values()), "the failure never happened")
+                    if not wt and any(x["body"].startswith(flow.MARK) for x in self.w.comments["7"]) and \
+                            {"name": "factory:parent"} in self.w.issues["o/r", "7"]["labels"]:
+                        self.go_away()
+                    for _ in range(3):
+                        self.step()
+                    self.assertEqual(self.filed(), [100, 101, 102], self.err)
+                    self.assertEqual(sorted(self.w.subs), ["9100", "9101", "9102"])
+                    self.assertEqual(self.marker()["slices"], [100, 101, 102])
+
+    def go_away(self):  # another machine goes on: no worktree, no queue
+        wts = fx.worktrees(fl.repo_ctx(self.main))
+        for n, p in wts.items():
+            git(self.main, "worktree", "remove", "--force", str(p))
+
+    def test_ABadListGetsOneBlocker(self):
+        for text, why, cfg in (("1. [T1] a: b\n2. no tier\n", "bad slice line: 2. no tier", ""), (LIST, "3 slices > max_slices 2", "max_slices = 2\n")):
+            with self.subTest(why):
+                self.fresh()
+                self.scene(text, cfg=cfg)
+                for _ in range(3):
+                    self.step()
+                self.assertEqual(self.filed(), [])
+                self.assertEqual([b.split(". Fix")[0] for b in self.blockers()], [why])
+
+    def test_AnEditAfterFilingChangesNothing(self):
+        self.scene()
+        self.step()
+        self.w.issues["o/r", "7"]["body"] = self.spec(LIST + "4. [T1] more: x\n")
+        self.go("slices", "7", listing="[]")
+        self.assertEqual(self.filed(), [100, 101, 102])
+        self.assertIn("edited after filing", self.out)
+
+    def test_FxSlicesIsTheOwnersApproval(self):
+        self.scene(reply=None, wt=False)
+        self.assertEqual(self.go("slices", "7"), 0, self.err)
+        self.assertEqual(self.filed(), [100, 101, 102])
+        self.began(100)
+
+    def test_FxSlicesRefusals(self):
+        for iss, text, why in (({"state": "CLOSED"}, LIST, "is closed"), ({}, "", "has no `## Slices` list")):
+            with self.subTest(why):
+                self.fresh()
+                self.scene(text, wt=False, **iss)
+                self.assertEqual(self.go("slices", "7"), 1)
+                self.assertIn(why, self.err)
+                self.assertEqual(self.filed(), [])
+
+    def test_ShapeRefusesAParent(self):
+        self.scene(wt=False, labels=[{"name": "factory:parent"}])
+        self.assertEqual(self.go("shape", "7"), 1)
+        self.assertIn("is a factory:parent issue\nNext: shape its slices: fx slices 7", self.err)
+
+    def test_UnpushedCommitsKeepTheWorktreeButNothingElse(self):  # owner, N8, N2
+        self.scene()
+        write(self.wt / "docs" / "spec.md", "x\n")
+        git(self.wt, "add", "-A")
+        git(self.wt, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "spec")
+        write(fl.notes_path(fl.repo_ctx(self.wt)), "## Blocker\nslices\n")
+        self.step()
+        self.assertTrue(self.wt.exists())
+        st = fl.repo_ctx(self.wt)["state"]
+        self.assertEqual((st["phase"], st["sessions"]), ("sliced", []))
+        self.assertEqual(self.stopped, ["s7"])
+        self.began(100)  # it holds no slot
+        self.go("status")
+        self.assertNotIn("unblock:", self.out)
+        self.w.issue(8, scope=["**"])
+        self.go("shape", "8")  # #7 holds no files
+        self.began(8)
+
+    def test_TheChainRunsInOrder(self):
+        self.scene(cfg="max_auto_slices = 20\n")
+        self.step()
+        self.began(100)
+        self.done(100)
+        self.step()
+        self.began(101)
+        self.assertIn("- [x] #100 Stats: words\n- [ ] #101 Stats: chars", self.w.issues["o/r", "7"]["body"])
+        self.done(101)
+        self.step()
+        self.began(102)
+        self.done(102)
+        self.step()
+        self.began()
+        self.assertEqual(self.w.issues["o/r", "7"]["state"], "CLOSED")
+        self.assertIn("## Slices done\n- [x] #100", self.w.comments["7"][-1]["body"])
+
+    def test_AFailedCloseTellsItOnce(self):
+        self.scene("1. [T1] a: b\n")
+        self.step()
+        self.done(100)
+        self.w.fail = {"issue close": 1}
+        for _ in range(2):
+            self.step()
+        self.assertEqual(sum("## Slices done" in x["body"] for x in self.w.comments["7"]), 1)
+        self.assertEqual(self.w.issues["o/r", "7"]["state"], "CLOSED")
+
+    def test_AMergedSliceIsNeverStartedAgain(self):  # N1: its issue stayed open
+        self.scene()
+        self.step()
+        self.done(100)
+        self.w.issues["o/r", "100"]["state"] = "OPEN"
+        self.step()
+        self.began()  # nor does slice 2: it depends on an open issue
+        self.w.issues["o/r", "100"]["state"] = "CLOSED"
+        self.step()
+        self.began(101)
+
+    def test_ASliceTheOwnerClosedIsDone(self):
+        self.scene()
+        self.step()
+        self.done(100)
+        self.w.prs["o/r"] = []
+        self.step()
+        self.began(101)
+
+    def test_ADeletedSliceOrDependencyStopsNothing(self):
+        self.scene()
+        self.step()
+        self.done(100)
+        del self.w.issues["o/r", "100"]
+        self.step()
+        self.began(101)
+
+    def test_TheOwnersDependencyHoldsTheNext(self):
+        self.scene()
+        self.step()
+        self.done(100)
+        self.w.issue(50)
+        self.w.issues["o/r", "101"]["body"] += "Depends on #50\n"
+        self.step()
+        self.began()
+        self.w.issues["o/r", "50"]["state"] = "CLOSED"
+        self.step()
+        self.began(101)
+
+    def test_AT3SliceStops(self):
+        self.scene("1. [T1] a: b\n2. [T1] c: d\n")
+        self.step()
+        self.done(100)
+        self.w.issues["o/r", "101"]["labels"] = [{"name": "tier:T3"}]
+        for _ in range(2):
+            self.step()
+            self.began()
+        self.assertEqual(self.blockers(), ["slice 2 is T3: run its interview. fx advance stopped the slices of #7; fx shape 101 goes on."])
+        self.w.say(7, "owner", "ok")
+        self.step()
+        self.began()
+        self.assertIn("stopped: slice 2 is T3", self.out)  # never silent
+        self.assertEqual(len(self.blockers()), 1)
+
+    def test_ASliceThatRoseStopsUntilAReply(self):
+        self.scene()
+        self.step()
+        self.done(100, tier=2)
+        for _ in range(2):
+            self.step()
+            self.began()
+        self.assertEqual([b.split(".")[0] for b in self.blockers()], ["slice 1 computed T2"])
+        self.w.say(7, "stranger", "go")
+        self.step()
+        self.began()
+        self.w.say(7, "owner", "fine")
+        self.step()
+        self.began(101)
+
+    def test_TheAutoCapAsksAndAReplyResetsIt(self):
+        self.scene(cfg="max_auto_slices = 1\n")
+        self.step()
+        self.done(100)
+        for _ in range(2):
+            self.step()
+            self.began()
+        self.assertEqual([b.split(".")[0] for b in self.blockers()], ["continue? 1 slices ran unattended"])
+        self.w.say(7, "owner", "yes")
+        self.step()
+        self.began(101)
+        self.assertEqual((self.marker()["auto"], self.marker()["told"]), (1, []))
+        self.done(101)
+        self.step()
+        self.assertEqual(len(self.blockers()), 2)  # it asks again
+
+    def test_AnUnansweredBlockerHoldsTheChain(self):
+        self.scene()
+        self.step()
+        self.done(100)
+        self.w.say(7, "owner", "## Blocker\nwait")
+        self.step()
+        self.began()
+        self.assertIn("wait for your reply", self.out)
+
+    def test_AForgedMarkerCountsForNothing(self):
+        self.scene(reply=None)
+        self.w.say(7, "stranger", flow.MARK + json.dumps({"list": [["1", "evil", "x"]], "slices": [], "auto": 0, "told": [], "claim": None}) + " -->")
+        self.w.issues["o/r", "7"]["labels"].append({"name": "factory:parent"})
+        self.step()
+        self.assertEqual(self.filed(), [])
+
+    def test_AnotherMachinesSliceIsNotStarted(self):  # finding 10
+        self.scene()
+        with mock.patch.object(flow.platform, "node", return_value="laptop"):
+            self.step()
+            self.began(100)
+        self.go_away()
+        flow.save_queue({"root": self.main}, [])
+        with mock.patch.object(flow.platform, "node", return_value="desktop"):
+            self.step()
+            self.began()
+            self.assertIn("started on another machine", self.out)
+        self.assertNotIn("laptop", json.dumps(self.w.comments))
+        with mock.patch.object(flow.platform, "node", return_value="laptop"):  # its own: it was never queued
+            self.step()
+            self.began(100)
+        self.assertEqual(self.marker()["auto"], 1)
+
+    def test_ItIsClaimedBeforeItIsQueued(self):
+        self.scene()
+        self.w.fail = {r"issues/comments/\d+ -X PATCH .*claim\": \[\"100": 1}
+        self.step()
+        self.began()
+        self.assertEqual(self.queue(), [])
+        self.step()
+        self.began(100)
+
+    def test_AClosedParentDropsItsQueuedSlice(self):
+        self.scene(cfg="max_parallel_sessions = 1\n")
+        self.add_wt(3, sessions=["s3"])
+        busy = agents(("s3", "working"))
+        self.step(listing=busy)
+        self.assertEqual([n for n, _ in self.queue()], ["100"])
+        self.w.issues["o/r", "7"]["state"] = "CLOSED"
+        self.step(listing=busy)
+        self.assertEqual(self.queue(), [])
+
+    def test_OneParentsFailureStopsNoOther(self):
+        self.scene()
+        self.step()
+        self.done(100)
+        self.w.issue(6, title="Other", labels=[{"name": "factory:parent"}])
+        self.w.issues = {k: self.w.issues[k] for k in sorted(self.w.issues, key=lambda k: int(k[1]))}  # the broken one first
+        self.w.say(6, "owner", flow.MARK + "not json -->")
+        self.assertEqual(self.step(), 1)  # counted
+        self.began(101)
+        self.assertIn("slices of 6", self.err)
+
+    def test_AWorkspaceParentHasNoMarkerAndIsLeftAlone(self):
+        self.scene(wt=False, reply=None, labels=[{"name": "factory:parent"}])
+        self.assertEqual(self.step(), 0, self.err)
+        self.assertEqual((self.filed(), self.started, self.w.issues["o/r", "7"]["state"]), ([], [], "OPEN"))
+
+    def test_AnotherMachinesFilingIsLeftAlone(self):  # M1
+        self.scene()
+        self.w.fail = {r"issue create .*chars": 2}  # twice: the same pass tries it again
+        with mock.patch.object(flow.platform, "node", return_value="laptop"):
+            self.step()
+        self.assertEqual(self.filed(), [100])
+        with mock.patch.object(flow.platform, "node", return_value="desktop"):
+            self.step()
+            self.assertEqual(self.filed(), [100])
+            self.assertIn("being filed on another machine", self.out)
+            later = flow.time.time() + 901
+            with mock.patch.object(flow.time, "time", return_value=later):
+                self.step()
+        self.assertEqual(self.filed(), [100, 101, 102])
+
+    def test_AParentWithoutAKnownMarkerIsNeverFiledAgain(self):  # M2
+        for what in ("deleted", "the approver's machine", "a workspace's parent"):
+            with self.subTest(what):
+                self.fresh()
+                self.scene(wt=False)
+                if what != "a workspace's parent":
+                    self.go("slices", "7")
+                if what == "deleted":
+                    self.w.comments["7"] = [c for c in self.w.comments["7"] if not c["body"].startswith(flow.MARK)]
+                    for n in self.filed():
+                        self.w.issues["o/r", str(n)]["state"] = "CLOSED"
+                elif what == "the approver's machine":
+                    os.environ["FACTORY_OWNER"] = "boss"
+                    self.w.issues["o/r", "7"]["labels"].append({"name": "ready"})
+                    self.w.events["7"] = [("boss", "ready", "2026-01-01T00:00:00Z")]
+                else:
+                    self.w.issues["o/r", "7"]["labels"].append({"name": "factory:parent"})
+                before = self.filed()
+                self.assertEqual(self.go("slices", "7"), 1)
+                self.assertIn("is a factory:parent already", self.err)
+                self.go("advance")
+                self.assertEqual((self.filed(), self.w.issues["o/r", "7"]["state"]), (before, "OPEN"))
+
+    def test_ASliceFiledByTheApproverIsReused(self):
+        self.scene()
+        self.w.fail = {r"issues/100 --jq": 1}
+        self.step()
+        self.w.issues["o/r", "100"]["author"] = {"login": "boss"}
+        self.step()
+        self.assertEqual(self.filed(), [100, 101, 102])
+
+    def test_FxSlicesIsNotForASessionOrActions(self):  # M3
+        for k in ("FACTORY_PHASE", "FACTORY_NEXT"):
+            with self.subTest(k):
+                self.fresh()
+                self.scene(wt=False)
+                os.environ[k] = str(self.tmp / "next") if k == "FACTORY_NEXT" else "shape"
+                try:
+                    self.assertEqual(self.go("slices", "7"), 1)
+                finally:
+                    del os.environ[k]
+                self.assertIn("the owner's approval", self.err)
+                self.assertEqual(self.filed(), [])
+
+    def test_ALabelCountsForItsOwnListOnly(self):  # M4: the list came again, with a new Blocker
+        two = "1. [T1] a: b\n2. [T2] c: d\n"
+        for ev, n in (((("owner", "2025-12-31T00:00:00Z"),), 0), ((("owner", "2025-12-31T00:00:00Z"), ("owner", "2026-02-01T00:00:00Z")), 2),
+                      ((("owner", "2026-02-01T00:00:00Z"), ("stranger", "2026-02-02T00:00:00Z")), 0)):
+            with self.subTest(ev):
+                self.fresh()
+                self.scene(two, labels=[{"name": "slices-approved"}])
+                self.w.events["7"] = [(who, "slices-approved", at) for who, at in ev]
+                self.step()
+                self.assertEqual(len(self.filed()), n, self.err)
+                if not n:
+                    self.assertIn("put `slices-approved` on it (it has T2 or T3 slices), as boss or owner", self.out)
+
+    def test_NothingIsFiledWhileASessionIsAtWork(self):  # it may be halfway through its list; unknown counts as at work
+        row = lambda status: json.dumps([{"id": "s7", "sessionId": "s7", "kind": "background", "state": "working", "status": status}])  # noqa: E731
+        for listing, n in ((row("busy"), 0), (row("waiting"), 0), ("not json", 0), (row("idle"), 3)):
+            with self.subTest(listing):
+                self.fresh()
+                self.scene()
+                self.step(listing=listing)
+                self.assertEqual(len(self.filed()), n, self.err)
+
+    def test_FxSlicesInsideTheParentsWorktree(self):  # M5
+        self.scene(reply=None)
+        self.assertEqual(self.go("slices", "7", cwd=self.wt), 0, self.err)
+        self.assertEqual(self.filed(), [100, 101, 102])
+        self.began(100)
+
+    def test_FilingStaysInTheFolderItRanIn(self):  # M6: fx watch at a workspace root went on in one repo only
+        self.scene()
+        ctx, sub = fl.repo_ctx(self.main), self.main / "textkit"
+        r = {"cfg": ctx["cfg"], "repo": "o/r", "root": self.main, "ctx": ctx, "key": None, "wts": flow.wts_of(ctx)}
+        with contextlib.chdir(sub), self.claude(agents(("s7", "blocked"))), mock.patch.object(fx, "run", self.w), \
+                contextlib.redirect_stdout(io.StringIO()):
+            flow.drop_parent(r, "7")
+            self.assertEqual(Path.cwd().resolve(), sub.resolve())
+        self.assertFalse(self.wt.exists())
+
+    def test_AnotherCloneOnThisMachineIsAnotherMachine(self):  # M7: WSL and Windows share a name
+        self.setup_main()
+        with mock.patch.object(fx, "main_root", lambda p: p):
+            a, b = flow.here({"root": self.main}), flow.here({"root": self.tmp})
+        self.assertNotEqual(a, b)
+
+    def test_WaitingIsNeverSilent(self):  # M8
+        self.scene()
+        self.step()
+        self.done(100)
+        self.w.issues["o/r", "100"]["state"] = "OPEN"
+        self.step()
+        self.began()
+        self.assertIn("slice #101 of #7 waits for #100", self.out)
+
+    def test_AWorktreeDeletedByHandHoldsNothing(self):
+        self.scene()
+        self.step()
+        flow.save_queue({"root": self.main}, [])
+        shutil.rmtree(self.add_wt(100, phase="shape"))
+        self.step(launch=fx.Refused("no"))
+        self.assertIn("starting 100", self.out)
+
+    def test_AReopenedParentStaysOpen(self):
+        self.scene("1. [T1] a: b\n")
+        self.step()
+        self.done(100)
+        self.step()
+        self.w.issues["o/r", "7"]["state"] = "OPEN"
+        self.step()
+        self.assertEqual(self.w.issues["o/r", "7"]["state"], "OPEN")
+
+    def test_ALongChecklistStopsNothing(self):
+        self.scene()
+        self.w.fail = {r"issues/7 -X PATCH": 1}
+        self.step()
+        self.began(100)
+
+    def test_AFailedLinkIsRetried(self):  # only a duplicate (422) means it is linked already
+        self.scene()
+        self.w.fail = {r"issues/7/sub_issues": 2}
+        for _ in range(3):
+            self.step()
+        self.assertEqual((sorted(self.w.subs), self.filed()), (["9100", "9101", "9102"], [100, 101, 102]))
+
+    def test_AFailedCallIsCountedAWaitIsNot(self):
+        for pat, code in ((r"issue create", 1), (r"labels=factory:parent", 1), (None, 0)):
+            with self.subTest(pat):
+                self.fresh()
+                self.scene("1. bad\n" if not pat else LIST)
+                self.w.fail = {pat: 1} if pat else {}
+                self.assertEqual(self.step(), code, self.err)

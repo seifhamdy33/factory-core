@@ -72,7 +72,7 @@ It reads the stack, test, lint and CI setup, asks only what the repo can't answe
 - a mutation sample (up to 3 most-changed modules, at most 15 minutes) and the ceiling it allows;
 - `.github/workflows/factory.yml` and `factory-merger.yml`, pinned to the current core SHA;
 - optionally `factory-agent.yml` (it asks);
-- the labels `spec-approved`, `hold`, `audit:ok`, `escaped`, `factory:conflict` (create `ready`, `triage`, `factory` and, in a
+- the labels `spec-approved`, `hold`, `audit:ok`, `escaped`, `factory:conflict`, `slices-approved` (create `ready`, `triage`, `factory` and, in a
   workspace, `factory:parent` yourself when you need them);
 - a `tier:T3` "Factory onboarding" issue and a spec file scoped to exactly the files the PR changes.
 

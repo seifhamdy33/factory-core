@@ -39,6 +39,8 @@ approver = ""                                 # the GitHub login whose spec-appr
 # agents = []                                 # PR authors the merger accepts; default: the owner, claude[bot],
                                               #   factory-agent[bot]
 # max_parallel_sessions = 2                   # fx sessions at once in this repo (1..8); the rest wait in fx's queue
+# max_slices = 8                              # most slices one parent may list (1..20)
+# max_auto_slices = 3                         # slices fx advance starts in a row before it asks "continue?" (1..20)
 # max_rebuilds = 1                            # repairs of one PR per base commit (0..3): fx advance merges the base
 # update_branches = true                      # false: the merger only logs "would update #n" (the kill switch)
 

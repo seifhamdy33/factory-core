@@ -24,3 +24,4 @@ flag = "none: <reason>"
 ## Risks and rollback
 
 ## Slices (multi-day work only; each slice is one PR)
+<!-- Too big for one PR: rename this heading to `## Slices`, one line per slice: 1. [T1] <title>: <done when> -->

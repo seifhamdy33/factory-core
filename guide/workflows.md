@@ -106,8 +106,21 @@ Auth, money, data deletion, CI, `.claude/`, `.factory/`, `CLAUDE.md`, or a `[tie
 - A PR that only *computes* T3 (say a T1 that touched `CLAUDE.md`) needs your review, not the label.
 
 ## A change too big for one PR
-Say so at kickoff, or let shape decide: it lists slices under `## Slices` in the spec and shapes only the first.
-After the first PR merges, start the next slice as its own kickoff ("factory: slice 2 of #57").
+Say so at kickoff, or let shape decide. Shape then writes the spec with a [`## Slices`](reference.md#slices) list instead
+of tests, one line per slice (`1. [T1] word count: words() counts words`), each with its own tier, and stops with a Blocker:
+1. Read the list. To approve it, reply on the issue with `ok` (or `yes`, `go`, `approve`, `approved`) as the first word;
+   any other reply files nothing. If a slice is T2 or T3, add the `slices-approved` label instead: a reply isn't enough.
+   To change the list, edit it (or `fx shape <n>` again) before you approve it.
+2. The next `fx advance` (bare `fx`, `fx watch`, or `fx slices <n>` at once, which needs neither the reply nor the label)
+   files each slice as a sub-issue of the parent, each depending on the one before, labels the parent `factory:parent`,
+   and starts slice 1.
+3. Each slice runs as a normal change: its own shape, build and PR. When one merges, the next starts by itself, and
+   the parent's checklist ticks it off.
+4. The chain stops and asks you on the parent when the next slice is T3 (start it yourself with `fx shape <slice>`),
+   when a merged slice's tier came out higher than its label, and after `max_auto_slices` (3) slices in a row
+   (`continue?`). Reply with anything to go on. Every pass prints what a parent waits for.
+5. When the last slice is done, fx comments `## Slices done` and closes the parent. To stop early, close the parent:
+   queued slices are dropped. To skip a slice, close it.
 
 ## A change across repos
 In a workspace repo (its `.factory/config.toml` has a `[workspace]` table listing the repos and their merge order):

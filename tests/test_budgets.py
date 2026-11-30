@@ -11,9 +11,9 @@ BUDGETS = {
     "plugins/factory/skills/idea/SKILL.md": 50,  # D23: it now holds the interview
     "plugins/factory/skills/shape/SKILL.md": 60,
     "plugins/factory/skills/onboard/SKILL.md": 70,  # new in Phase 3 (D26), stated to the owner
-    "bin/fx": 425,  # owner 2026-11-27: raised from 220 to 340 (waiting list, pin check, ship), then to 345 (setup); 2026-11-28: to 375 (G6, Phase 1c); D27: to 385 (audit A4, B3, B4); D28: to 392 (audit C, Blocker answers); D30: to 410 (fx_flow wiring), then 420, then 425 (all owner)
+    "bin/fx": 430,  # owner 2026-11-27: raised from 220 to 340 (waiting list, pin check, ship), then to 345 (setup); 2026-11-28: to 375 (G6, Phase 1c); D27: to 385 (audit A4, B3, B4); D28: to 392 (audit C, Blocker answers); D30: to 410 (fx_flow wiring), then 420, 425, 430 (all owner)
     "bin/fx.cmd": 1,
-    "bin/fx_flow.py": 530,  # new (D30); owner: 260 -> 360 (slices) -> 430 (review round 3) -> 510 (conflict repair) -> 530 (its review fixes)
+    "bin/fx_flow.py": 835,  # new (D30); owner: 260 -> 360 (slices) -> 430 (review round 3) -> 510 (conflict repair) -> 530 (its review fixes) -> 835 (slices)
     "ci/gates.py": 215,  # D27: raised from 200 (audit A2, A3: tier history, acceptance lock)
     "ci/tier.py": 200,
     "ci/integrity.py": 200,

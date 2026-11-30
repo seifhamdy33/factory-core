@@ -163,6 +163,8 @@ def shape(ctx, n, ref, key=None, force=False):  # -> launch's exit code, or None
     owners = intake(repo, n, iss, cfg, "shape")
     if "workspace" in cfg and "factory:parent" in {lb["name"] for lb in iss["labels"]}:
         refuse(f"#{n} is a workspace parent: /factory:idea split it into slices", "fx shape <key>#<slice> for each slice")
+    if "factory:parent" in {lb["name"] for lb in iss["labels"]}:
+        refuse(f"#{n} is a factory:parent issue", f"shape its slices: fx slices {ref}")
     main = main_root(ctx["root"])
     if not os.environ.get("FACTORY_NEXT"):  # A4: in Actions the checkout fetched it all, and keeps no credential
         run(["git", "fetch", "origin"], main)
@@ -312,7 +314,8 @@ def cmd_clean(a):
     clean(w, n, pr["url"])
 
 def clean(w, n, url):  # archive the notes and packet, stop the sessions, remove the worktree and branch
-    ledger(w, url)  # replaces the row, so review fixes after ship are counted
+    if url:  # a sliced parent has no PR
+        ledger(w, url)  # replaces the row, so review fixes after ship are counted
     arch = fl.home() / "archive" / w["repo"] / n
     arch.mkdir(parents=True, exist_ok=True)
     for f in (fl.notes_path(w), w["work"] / "packet.md"):
@@ -374,7 +377,7 @@ def waiting(repos):  # the "Waiting on you" list; approver and order come from c
             st, prog = w["state"], fl.notes_path({"root": Path(w["path"]), "issue": i})
             if str(st.get("ship", "")).startswith("failed:"):
                 out.append(f"{ref_of(r, i)}: ship failed at {st['ship'][7:]}. Next: `fx build {ref_of(r, i)}`")
-            if prog.is_file() and fl.BLOCKER.search(prog.read_text("utf-8", "replace")):
+            if st.get("phase") != "sliced" and prog.is_file() and fl.BLOCKER.search(prog.read_text("utf-8", "replace")):
                 out.append(f"unblock: {prog}")
             if by_url.get(st.get("pr"), {}).get("state") == "MERGED":
                 out.append(f"`fx clean {ref_of(r, i)}`")
@@ -401,7 +404,7 @@ def cmd_status(a):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="fx", description="factory CLI (Phase 1, local only)")
     sub = p.add_subparsers(dest="cmd")
-    for name, pos, flags in (("status", [], []), ("shape", ["ref"], ["--force"]), ("advance", [], []), ("build", ["ref"], []), ("clean", ["ref"], []),
+    for name, pos, flags in (("status", [], []), ("shape", ["ref"], ["--force"]), ("advance", [], []), ("slices", ["ref"], []), ("build", ["ref"], []), ("clean", ["ref"], []),
                              ("verify", [], ["--fast", "--full"]), ("ship", ["id?"], [])):
         sp = sub.add_parser(name)
         for x in pos:
