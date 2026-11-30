@@ -282,8 +282,9 @@ def cmd_ship(a):
     print(url)
     print(f"Next: as {cfg['authority']['approver'] or 'the approver'}, review the spec on {url} and add label {LABEL}."
           if t >= 3 else "Next: wait for CI; fx lists the PR under Waiting on you.")
-    try:  # D30: a finished ship may free a slot for a queued issue
-        flow.advance(main_root(w["root"]))
+    try:  # D30: a finished ship may free a slot for a queued issue (a repair's ship is already part of a pass)
+        if getattr(a, "advance", True):
+            flow.advance(main_root(w["root"]))
     except Exception as e:  # noqa: BLE001 (the ship itself succeeded)
         print(f"fx ship: shipped, but fx advance failed: {flow.first_line(e)}", file=sys.stderr)
 

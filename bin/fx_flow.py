@@ -1,6 +1,6 @@
 """fx_flow (D30): the queue of work and `fx advance` (parallel sessions, overlap), then the merge queue as fx shows it
 (red checks (C2), conflicts, positions). A pass is safe to rerun: its state is in queue.json, state.json and on GitHub."""
-import contextlib, json, os, re, shutil, subprocess, sys, time
+import argparse, contextlib, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -296,10 +296,98 @@ def clean_merged(r):  # merged worktrees go; one with changes, or with commits G
         finally:  # clean leaves the folder it removes, or Windows keeps it, emptied; fx watch at a workspace root stays there
             os.chdir(here if here.is_dir() and fl.git(here, "rev-parse", "--show-toplevel") else r["root"])
 
+def red_checks(rollup):
+    return [c.get("name") or c.get("context") for c in rollup or [] if (c.get("conclusion") or c.get("state") or "").upper() in RED]
+
+def own_pr(r, w):  # the open PR of a worktree that is still there
+    return w["path"].is_dir() and next((p for p in r["prs"] if p["state"] == "OPEN" and p["url"] == w["state"].get("pr")), None)
+
+def red_update(r, w, p):  # the red checks of a PR whose branch got an update this worktree doesn't have (the merger's)
+    b = f"origin/{w['state'].get('branch')}"
+    if fl.git(w["path"], "rev-parse", "HEAD") == fl.git(w["path"], "rev-parse", b) or fl.git(w["path"], "merge-base", "--is-ancestor", "HEAD", b) is None:
+        return []
+    got = fx.gh_json("pr", "view", p["number"], "-R", r["repo"], "--json", "statusCheckRollup")
+    waits = w["state"].get("tier") == 3 and fx.LABEL not in {lb["name"] for lb in p["labels"]}  # its integrity is red until approved
+    return [c for c in red_checks(got["statusCheckRollup"]) if not (waits and c == "factory/integrity")]
+
+def repair_one(r, i, w, p):
+    """Merge the base into a PR's worktree when the PR conflicts, or is red after an update; at most max_rebuilds times per
+    base. -> "ship": merged cleanly, to be shipped; "launched": a build session resolves it; None: nothing to do now."""
+    path, st, ref, cfg = w["path"], w["state"], fx.ref_of(r, i), r["cfg"]["authority"]
+    red = red_update(r, w, p)
+    if not red and CONFLICT not in {lb["name"] for lb in p["labels"]}:
+        return None
+    git = lambda *a: fl.git(path, *a)  # noqa: E731
+    base, head, spent = git("rev-parse", "origin/HEAD"), git("rev-parse", "HEAD"), st.get("rebuilds") or {}
+    if spent.get(base, 0) >= cfg["max_rebuilds"]:
+        return None  # the Blocker is the owner's: `conflict: fx build <n>`
+    live = running(r)  # read again for each: the sessions this pass launched count too
+    if i in live or len(live) >= cfg["max_parallel_sessions"]:
+        print(f"fx advance: repair of {ref} waits: {'its session is running' if i in live else f'{len(live)} sessions running'}")
+        return None
+    if git("status", "--porcelain", "-uno") != "":
+        return None  # listed: commit or stash
+    ok = all(git("merge", "--no-edit", b) is not None for b in (f"origin/{st['branch']}", "origin/HEAD"))
+    files = (git("diff", "--name-only", "--diff-filter=U") or "").splitlines()
+    def undo():
+        git("merge", "--abort")
+        git("reset", "--keep", head)
+    if not ok and not files:  # git refused to merge, e.g. an untracked file is in the way
+        undo()
+        fx.refuse(f"git could not merge the base into {path}", "merge it by hand")
+    ship = str(st.get("ship") or "")
+    if ok and not red and git("rev-parse", "HEAD") == head and ship.startswith("failed:") and ship not in ("failed:packet", "failed:push", "failed:label"):
+        red = ship[7:].split(",")  # merged by an earlier pass, and its verify was red: a session's work
+    ctx, spend = fl.repo_ctx(path), {"rebuilds": spent | {base: spent.get(base, 0) + 1}}
+    if ok and not red:
+        fl.save_state(ctx, ship=None, **spend)  # spent first: no other pass ships it meanwhile
+        return "ship"
+    # names a PR can choose: claude is a .CMD on Windows, where a quote or % in them could run something
+    safe = lambda s: re.sub(r"[^\w ,./()@+:#=-]", "?", s)  # noqa: E731
+    base_name, files, red = safe(git("rev-parse", "--abbrev-ref", "origin/HEAD")), safe(", ".join(files)), safe(", ".join(map(str, red)))
+    prompt = (f"Resolve the merge with `{base_name}` (conflicted files: {files or 'none'}; failing checks: {red or 'none'})."
+              " Keep the spec and the locked acceptance tests unchanged. Then run `fx ship`.")
+    try:
+        fl.save_state(ctx, phase="build", ship=reship(w), stop={"blocker_consumed": (st.get("stop") or {}).get("blocker_consumed")})  # as fx build
+        fx.launch(fl.repo_ctx(path), prompt, "build")  # an unclear start is spent too: it may be running
+    except (fx.Refused, OSError):  # no session: the next pass tries again
+        undo()
+        fl.save_state(ctx, **{k: st.get(k) for k in ("phase", "ship", "stop")})
+        raise
+    fl.save_state(ctx, **spend)
+    return "launched"
+
+def repair(r, acts):  # -> the issues to ship once the lock is free: a full verify can take an hour
+    ships = []
+    for i, w in list(r["wts"].items()):
+        try:
+            did = (p := own_pr(r, w)) and repair_one(r, i, w, p)
+            ships += [i] if did == "ship" else []
+            acts["repaired"] += did == "launched"
+        except Exception as e:  # noqa: BLE001 (the other worktrees go on)
+            acts["failed"] += 1
+            print(f"fx advance: repair of {fx.ref_of(r, i)} failed: {first_line(e)}", file=sys.stderr)
+        r["wts"] = wts_of(r["ctx"])
+    return ships
+
+def ship_merge(r, i, acts):  # a clean merge; a red verify gives the attempt back, and the next pass launches a session
+    w, ref = r["wts"][i], fx.ref_of(r, i)
+    print(f"fx advance: {ref} merged cleanly: verifying and shipping it (this can take a while)", flush=True)
+    try:
+        with contextlib.chdir(w["path"]):  # by number, in its own repo
+            fx.cmd_ship(argparse.Namespace(id=i, advance=False))
+        acts["repaired"] += 1
+    except Exception as e:  # noqa: BLE001 (the other worktrees go on)
+        acts["failed"] += 1
+        print(f"fx advance: shipping the merge of {ref} failed: {first_line(e)}", file=sys.stderr)
+        st = fl.load_json(w["path"] / ".factory" / "work" / i / "state.json", {})
+        if str(st.get("ship")).startswith("failed:") and st["ship"] not in ("failed:packet", "failed:push", "failed:label"):
+            fl.save_state(fl.repo_ctx(w["path"]), rebuilds=w["state"].get("rebuilds") or {})
+
 def advance(cwd="."):
-    """One pass over the repo, or every workspace repo: clean merged worktrees, start what may start. -> the counts, or
-    None if another fx holds the lock. One repo's failure is counted and never stops the others."""
-    acts = {"started": 0, "queued": 0, "failed": 0}
+    """One pass over the repo, or every workspace repo: clean merged worktrees, repair conflicts, start what may start. ->
+    the counts, or None if another fx holds the lock. One repo's failure is counted and never stops the others."""
+    acts, ships = {"started": 0, "queued": 0, "failed": 0, "repaired": 0}, []
     if os.environ.get("FACTORY_NEXT"):  # GitHub Actions: one issue at a time, in the checkout a build is using
         return acts
     with lock() as ok:
@@ -310,13 +398,17 @@ def advance(cwd="."):
             try:
                 r = entry({**c, "root": fx.main_root(c["root"])}, key)  # the pass may remove the worktree it runs in
                 clean_merged(r)
-                if load_queue(r):
+                if load_queue(r) or any(own_pr(r, w) for w in r["wts"].values()):
                     fx.run(["git", "fetch", "origin"], fx.main_root(r["root"]))
                     use_open(r, fx.gh_json(*open_list(r)))
+                    before = r["wts"]
+                    ships += [({**r, "wts": before}, i) for i in repair(r, acts)]
                     start_queued(r, acts)
             except Exception as e:  # noqa: BLE001 (the other repos go on)
                 acts["failed"] += 1
                 print(f"fx advance: {key or c['repo']}: {first_line(e)}", file=sys.stderr)
+    for r, i in ships:
+        ship_merge(r, i, acts)
     return acts
 
 def said(acts):
@@ -379,8 +471,7 @@ def enrich(r):
         print(f"fx: dependency cycle: {', '.join(f'#{n}' for n in cycle)} (ordered by number)", file=sys.stderr)
     for k, p in enumerate(order, 1):
         got = ask(f"checks of #{p['number']}", "pr", "view", p["number"], *repo, "--json", "baseRefName,headRefOid,statusCheckRollup") or {}
-        red = [c.get("name") or c.get("context") for c in got.get("statusCheckRollup") or []
-               if (c.get("conclusion") or c.get("state") or "").upper() in RED]
+        red = red_checks(got.get("statusCheckRollup"))
         behind = None  # only the kill switch asks; GitHub's own mergeStateStatus says BEHIND only with branch protection (D25)
         if got and not r["cfg"]["authority"]["update_branches"]:
             cmp = f"repos/{r['repo']}/compare/{quote(got['baseRefName'], safe='')}...{got['headRefOid']}"
@@ -391,7 +482,9 @@ def pr_line(r, p, ref, expected=frozenset()):  # expected: red for a reason the 
     """bare fx's line for an open factory PR: a conflict, red CI (C2), behind, its place in the queue, else review/merge."""
     url, f = p["url"], r.get("flow", {}).get(p["url"])
     if CONFLICT in {lb["name"] for lb in p["labels"]}:
-        return f"conflict: fx build {ref}"
+        w = next((w for w in r["wts"].values() if own_pr(r, w) is p), None)
+        dirty = w and fl.git(w["path"], "status", "--porcelain", "-uno") and not redone(r, ref.split("#")[-1], w)
+        return f"conflict: commit or stash in {w['path']}" if w and dirty else f"conflict: fx build {ref}"
     if not f:  # a draft, or the queue is unknown
         return f"review/merge: {url}"
     if red := [c for c in f["red"] if c not in expected]:

@@ -1883,3 +1883,304 @@ class Callers(WorkTest):
             fx.main(["--help"])
         self.assertIn("advance", out.getvalue())
         self.assertIn("watch", out.getvalue())
+
+
+SPENT = agents(("s3", "done"))
+
+class RepairWork(Work):  # plus the checks of one PR
+    red: list = []
+
+    def __call__(self, cmd, cwd=None, env=None):
+        c = [str(x) for x in cmd]
+        if c[:3] == ["gh", "pr", "view"]:
+            self.calls.append(" ".join(c))
+            return json.dumps({"statusCheckRollup": [{"name": n, "conclusion": "FAILURE"} for n in self.red]})
+        return super().__call__(cmd, cwd, env)
+
+
+class Repair(WorkTest):  # item 10: real git merges; GitHub, claude and ship are faked
+    def setUp(self):
+        super().setUp()
+        self.w = RepairWork()
+        os.environ |= {f"GIT_{w}_{k}": "t@example.com" if k == "EMAIL" else "t" for w in ("AUTHOR", "COMMITTER") for k in ("NAME", "EMAIL")}
+
+    def scene(self, theirs="README.md", label=True, cfg="", tier=1, **state):
+        self.setup_main(f'project = "demo"\n[authority]\napprover = "owner"\n{cfg}')
+        self.wt = self.add_wt(3, changes={"README.md": "mine\n"}, pr="https://github.com/o/r/pull/30", sessions=["s3"], **({"ship": "ok", "tier": tier} | state))
+        git(self.main, "update-ref", "refs/remotes/origin/f/3-thing", "f/3-thing")
+        self.w.pr(30, "f/3-thing", labels=[{"name": "factory:conflict"}] if label else [])
+        self.w.issue(3, scope=["README.md"])
+        self.move(theirs)
+
+    def move(self, rel, text="theirs\n"):  # the base moves on
+        write(self.main / rel, text)
+        git(self.main, "add", "-A")
+        git(self.main, "commit", "-q", "-m", f"base {rel}")
+        self.remote_head(self.main)
+
+    def appmerge(self):  # the App's update-branch: origin/f/3-thing = our head merged with the base
+        t = self.tmp / f"app{len(list(self.tmp.iterdir()))}"
+        git(self.main, "worktree", "add", "-q", "--detach", str(t), "origin/f/3-thing")
+        git(t, "merge", "-q", "--no-edit", "origin/HEAD")
+        git(self.main, "update-ref", "refs/remotes/origin/f/3-thing", fl.git(t, "rev-parse", "HEAD"))
+        git(self.main, "worktree", "remove", "--force", str(t))
+
+    def step(self, ship=None, launch=None, listing=SPENT):
+        def shipped(a):
+            self.shipped.append((a.id, str(os.getcwd()), fl.git(os.getcwd(), "status", "--porcelain", "-uno"), self.free()))
+            return ship(a) if ship else fl.save_state(fl.repo_ctx(self.wt), ship="ok")
+        self.shipped = []
+        with mock.patch.object(fx, "cmd_ship", shipped):
+            self.code = self.go("advance", launch=launch, listing=listing)
+        self.state = fl.load_json(self.wt / ".factory" / "work" / "3" / "state.json")
+        self.base = fl.git(self.main, "rev-parse", "origin/HEAD")
+
+    def free(self):  # the machine lock can be taken
+        fd = fl._try_lock(fl.home() / "locks" / "advance.lock")
+        if fd is not None:
+            fl._lk(fd, False)
+            os.close(fd)
+        return fd is not None
+
+    def conflicted(self):
+        return fl.git(self.wt, "diff", "--name-only", "--diff-filter=U")
+
+    def test_ACleanMergeShipsOutsideTheLock(self):
+        self.scene("other.py")
+        self.step()
+        self.assertEqual([(x[0], x[2], x[3]) for x in self.shipped], [("3", "", True)], self.err)
+        self.assertTrue(os.path.samefile(self.shipped[0][1], self.wt))
+        self.assertEqual((self.code, self.started, self.state["rebuilds"]), (0, [], {self.base: 1}))
+        self.assertIn("repaired 1", self.out)
+        self.assertTrue((self.wt / "other.py").exists())
+
+    def test_AConflictLaunchesOnceThenTheLimitHolds(self):
+        self.scene()
+        self.step()
+        self.assertEqual((len(self.started), self.conflicted(), self.state["rebuilds"], self.state["phase"], self.state["ship"]), (1, "README.md", {self.base: 1}, "build", None), self.err)
+        self.assertIn("conflicted files: README.md; failing checks: none", self.started[0][1])
+        self.assertIn("Keep the spec and the locked acceptance tests unchanged. Then run `fx ship`.", self.started[0][1])
+        self.step()
+        self.assertEqual((self.started, self.shipped), ([], []))
+
+    def test_ANewBaseIsTriedAgain(self):
+        self.scene(rebuilds={"0" * 40: 1})
+        self.step()
+        self.assertEqual(len(self.started), 1)
+        self.assertEqual(self.state["rebuilds"], {"0" * 40: 1, self.base: 1})
+
+    def test_MaxRebuildsZero(self):
+        self.scene(cfg="max_rebuilds = 0\n")
+        self.step()
+        self.assertEqual((self.started, self.shipped, self.conflicted()), ([], [], ""))
+
+    def test_ALiveSessionOrTheCapWaits(self):
+        self.scene()
+        self.step(listing=agents(("s3", "working")))
+        self.assertEqual((self.started, self.conflicted()), ([], ""))
+        self.assertIn("repair of 3 waits: its session is running", self.out)
+        self.add_wt(4, sessions=["s4"])
+        self.add_wt(5, sessions=["s5"])
+        self.step(listing=agents(("s4", "working"), ("s5", "working")))
+        self.assertEqual(self.started, [])
+        self.assertIn("repair of 3 waits: 2 sessions running", self.out)
+
+    def test_ADirtyTreeIsListedNotMerged(self):
+        self.scene()
+        write(self.wt / "README.md", "unsaved\n")
+        self.step()
+        self.assertEqual((self.started, self.shipped, (self.wt / "README.md").read_text()), ([], [], "unsaved\n"))
+        self.go("status", listing=SPENT)
+        self.assertIn("conflict: commit or stash in", self.out)
+        self.assertNotIn("rebuilds", self.state)
+
+    def test_AFailedLaunchUndoesTheMerge(self):
+        for err in (FileNotFoundError("claude"), OSError("boom"), None):
+            with self.subTest(repr(err)):
+                self.fresh()
+                self.scene()
+                head = fl.git(self.wt, "rev-parse", "HEAD")
+                def boom(*a, **k):
+                    if err:
+                        raise err
+                    fx.refuse("claude --bg did not start", "fix it")
+                self.step(launch=boom)
+                self.assertEqual((fl.git(self.wt, "rev-parse", "HEAD"), self.conflicted(), fl.git(self.wt, "status", "--porcelain", "-uno")), (head, "", ""))
+                self.assertNotIn("rebuilds", self.state)
+                self.assertEqual(self.state["ship"], "ok", "an undone repair must leave the shipped state as it was")
+                self.assertEqual(self.code, 1)
+
+    def test_ARedVerifyGetsASessionOnTheNextPass(self):  # N1
+        self.scene("other.py")
+        def red(a):
+            fl.save_state(fl.repo_ctx(self.wt), ship="failed:unit,lint")
+            fx.refuse("verify --full failed", "fix it")
+        self.step(ship=red)
+        self.assertEqual((len(self.shipped), self.started), (1, []))
+        self.step(ship=red)
+        self.assertEqual((self.shipped, len(self.started)), ([], 1), self.err + self.out)
+        self.assertIn("failing checks: unit, lint", self.started[0][1])
+        self.assertEqual(self.state["rebuilds"], {self.base: 1})
+        self.step(ship=red)
+        self.assertEqual((self.shipped, self.started), ([], []))
+
+    def test_AFailedPushIsNotASessionsWorkAndIsNotCounted(self):
+        self.scene("other.py")
+        def push(a):
+            fl.save_state(fl.repo_ctx(self.wt), ship="failed:push")
+            fx.refuse("git push failed", "x")
+        self.step(ship=push)
+        self.step(ship=push)
+        self.assertEqual((self.started, self.state["rebuilds"]), ([], {self.base: 1}))
+        self.assertIn("repaired 0", self.out)
+
+    def test_AFailureBeforeShipsStagesIsNoSuccess(self):  # old finding 3: a stale ship state
+        self.scene("other.py")
+        self.step(ship=lambda a: fx.refuse("gh is down", "x"))
+        self.assertIn("repaired 0", self.out)
+        self.assertEqual((self.code, self.started), (1, []))
+
+    def test_TheAppsUpdateIsTakenFirst(self):
+        self.scene("other.py")
+        self.appmerge()
+        self.move("third.py")
+        self.step()
+        self.assertEqual(len(self.shipped), 1, self.err)
+        self.assertIsNotNone(fl.git(self.wt, "merge-base", "--is-ancestor", "origin/f/3-thing", "HEAD"))
+
+    def test_ALocalCommitAndTheAppsUpdate(self):  # N3: a fast-forward can't; a merge can
+        self.scene("other.py")
+        self.appmerge()
+        write(self.wt / "late.py", "x\n")
+        git(self.wt, "add", "-A")
+        git(self.wt, "commit", "-q", "-m", "late")
+        self.step()
+        self.assertEqual(len(self.shipped), 1, self.err)
+        self.assertIsNotNone(fl.git(self.wt, "merge-base", "--is-ancestor", "origin/f/3-thing", "HEAD"))
+
+    def test_RedAfterABaseUpdate(self):
+        self.scene("other.py", label=False)
+        self.w.red = ["test"]
+        self.step()
+        self.assertEqual((self.started, self.shipped), ([], []), "red without an update is the owner's (C2)")
+        self.appmerge()
+        self.step()
+        self.assertEqual((len(self.started), self.shipped), (1, []), self.err)
+        self.assertIn("conflicted files: none; failing checks: test", self.started[0][1])
+        self.step()
+        self.assertEqual(self.started, [])
+
+    def test_AnUnapprovedT3sIntegrityIsNotRed(self):
+        self.scene("other.py", label=False, tier=3)
+        self.appmerge()
+        self.w.red = ["factory/integrity"]
+        self.step()
+        self.assertEqual((self.started, self.shipped), ([], []))
+
+    def test_GitRefusesTheMerge(self):  # an untracked file is in the way: not a conflict
+        self.scene("other.py")
+        write(self.wt / "other.py", "untracked\n")
+        head = fl.git(self.wt, "rev-parse", "HEAD")
+        self.step()
+        self.assertEqual((self.started, self.shipped, fl.git(self.wt, "rev-parse", "HEAD"), (self.wt / "other.py").read_text()), ([], [], head, "untracked\n"))
+        self.assertEqual(self.code, 1)
+        self.assertNotIn("rebuilds", self.state)
+
+    def test_ARepairCountsAgainstTheCapInTheSamePass(self):
+        self.scene(cfg="max_parallel_sessions = 1\n")
+        self.w.issue(7, scope=["zzz/**"])
+        self.put(7)
+        def launch(ctx, prompt, phase):
+            fl.save_state(ctx, sessions=["s3", "s9"], launches=1)
+            return 0
+        self.step(launch=launch, listing=agents(("s3", "done"), ("s9", "working")))
+        self.assertEqual([p for _, p in self.started if p.startswith("/factory:shape")], [], self.out)
+        self.assertEqual(self.queue(), [("7", "1 sessions running (max_parallel_sessions = 1)")])
+
+    def test_AnUnclearStartIsSpentAndKept(self):
+        self.scene()
+        self.step(launch=lambda *a, **k: 1)
+        self.assertEqual((self.state["rebuilds"], self.conflicted()), ({self.base: 1}, "README.md"))
+
+    def test_OneRepairsFailureLeavesTheOthers(self):
+        self.scene("other.py")
+        self.add_wt(4, changes={"z.py": "z\n"}, pr="https://github.com/o/r/pull/40", sessions=["s4"], ship="ok")
+        self.w.pr(40, "f/4-thing", labels=[{"name": "factory:conflict"}])  # no origin/f/4-thing: git refuses
+        self.step()
+        self.assertEqual(len(self.shipped), 1, self.err)
+        self.assertIn("repair of 4 failed", self.err)
+
+    def test_AnUnfetchableBranchMergesNothing(self):
+        self.scene("other.py")
+        git(self.main, "update-ref", "-d", "refs/remotes/origin/f/3-thing")
+        head = fl.git(self.wt, "rev-parse", "HEAD")
+        self.step()
+        self.assertEqual((self.started, self.shipped, fl.git(self.wt, "rev-parse", "HEAD")), ([], [], head))
+
+    def test_OnActionsNothingIsRepaired(self):
+        self.scene()
+        with mock.patch.dict(os.environ, {"FACTORY_NEXT": str(self.tmp / "next")}):
+            self.step()
+        self.assertEqual((self.started, self.shipped, self.conflicted()), ([], [], ""))
+
+    def test_TheOwnersMergeInProgressIsLeftAlone(self):  # dirty: unmerged files count as tracked changes
+        self.scene()
+        fl.git(self.wt, "merge", "--no-edit", "origin/HEAD")
+        self.step()
+        self.assertEqual((self.started, self.conflicted()), ([], "README.md"))
+
+    def test_NamesAPrCanChooseAreHarmlessInThePrompt(self):  # claude is a .CMD on Windows; as in the other prompts
+        self.scene("other.py", label=False)
+        self.appmerge()
+        self.w.red = ['build" & calc.exe & "', "%PATH%", "a|b>c<d", "ci / test (3.11)", "two" + chr(10) + "lines", "`x` $(y)"]
+        self.step()
+        prompt = self.started[0][1]
+        for ch in '<>|&%"$' + chr(10):
+            self.assertNotIn(ch, prompt)
+        self.assertIn("ci / test (3.11)", prompt)
+        self.assertEqual(prompt.count("`"), 4)  # the base's name and fx ship
+
+    def test_AConflictedFilesNameIsHarmlessInThePrompt(self):
+        self.scene()
+        name = "a&b%x%.txt"  # what Windows allows in a name
+        for d in (self.wt, self.main):
+            write(d / name, f"{d}")
+            git(d, "add", "-A")
+            git(d, "commit", "-q", "-m", "name")
+        git(self.main, "update-ref", "refs/remotes/origin/f/3-thing", "f/3-thing")
+        self.remote_head(self.main)
+        self.step()
+        self.assertIn("conflicted files: README.md, a?b?x?.txt;", self.started[0][1])
+
+    def test_AnUnrelatedDirtyFileStopsItToo(self):  # git would merge around it, and the ship would leave it out
+        self.scene("other.py")
+        write(self.wt / "textkit" / "words.py", "unsaved\n")
+        head = fl.git(self.wt, "rev-parse", "HEAD")
+        self.step()
+        self.assertEqual((self.code, self.started, self.shipped, fl.git(self.wt, "rev-parse", "HEAD")), (0, [], [], head), self.err)
+        self.assertEqual((self.wt / "textkit" / "words.py").read_text(), "unsaved\n")
+        self.assertNotIn("rebuilds", self.state)
+
+    def test_TheLimitHoldsOnceTheSessionCommitted(self):  # it resolved and committed, and ended without shipping
+        self.scene()
+        self.step()
+        write(self.wt / "README.md", "both\n")
+        git(self.wt, "add", "-A")
+        git(self.wt, "commit", "-q", "-m", "resolved")
+        self.assertEqual(fl.git(self.wt, "status", "--porcelain", "-uno"), "")
+        self.step()
+        self.assertEqual((self.started, self.shipped), ([], []))
+        self.move("new.py")  # a new base: one more try
+        self.step()
+        self.assertEqual((self.started, len(self.shipped)), ([], 1), self.err)
+
+    def test_AFailedPushIsShippedAgainWhileTheLimitAllows(self):  # nothing a build session would fix
+        self.scene("other.py", cfg="max_rebuilds = 2\n")
+        def push(a):
+            fl.save_state(fl.repo_ctx(self.wt), ship="failed:push")
+            fx.refuse("git push failed", "x")
+        for n in (1, 2):
+            self.step(ship=push)
+            self.assertEqual((len(self.shipped), self.started, self.state["rebuilds"]), (1, [], {self.base: n}), self.err)
+        self.step(ship=push)
+        self.assertEqual((self.shipped, self.started), ([], []))

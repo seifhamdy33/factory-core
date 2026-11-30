@@ -43,7 +43,7 @@ factory merger: #58 not merging: T2 > auto_merge_ceiling T1: computed T2: change
 | `author … is not an agent identity` | A PR by someone not in `[authority] agents`: merge it yourself |
 | `the hold label is on` | Remove `hold`, or merge yourself |
 | `waits for #m (open dependency)` | Its issue says `Depends on #m`: close #m, or remove the line. A PR that was already green when you closed #m needs an event of its own (a push, a label change) to be looked at again |
-| ``the `factory:conflict` label is on`` | Merge the base into its branch in the worktree, resolve it, then `fx ship`; or remove the label if you pushed the fix yourself |
+| ``the `factory:conflict` label is on`` | `fx advance` repairs it once per base commit; otherwise merge the base into its branch in the worktree, resolve it, then `fx ship`; or remove the label if you pushed the fix yourself |
 | `T<n> > auto_merge_ceiling …` | Above the ceiling: review and merge yourself. "capped by the mutation score" means the score, not the setting, set the limit |
 | `… no coverage artifact …` / coverage below 80% | Make CI upload `coverage`/`lcov.info` on `pull_request`, or add tests; meanwhile merge yourself |
 | `integrity fails: I…` | Fix the flagged problem (see the gate comment) |

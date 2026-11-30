@@ -163,7 +163,11 @@ fight over one resource (a docker stack, a port), name it in `[verify] fast_lock
 - After each merge (the merger's or yours), the merger updates the next PR in line with the base so its checks rerun:
   one update per wake. It doesn't hold back a PR that is already up to date and green, whatever its place; `fx` shows
   the `merge queue` position. A line of its own, exactly `Depends on #m`, in the issue holds a PR until #m is closed.
-- A PR that no longer merges cleanly gets `factory:conflict` and a Blocker, and `fx` shows `conflict: fx build <n>`.
+- A PR that no longer merges cleanly gets `factory:conflict` and a Blocker. If its worktree is on this machine, the next
+  `fx advance` merges the base into it, once per base commit (`max_rebuilds`). A clean merge is verified and shipped.
+  A conflict, or a red verify on the pass after it, gets one build session (it counts against the cap). The same goes
+  for a PR whose checks went red after the merger updated its branch. With uncommitted changes there it merges nothing
+  and shows `conflict: commit or stash in <path>`. Otherwise `fx` shows `conflict: fx build <n>` until it is resolved.
 - A PR whose CI is red shows `CI red: fx build <n>` under Waiting on you.
 
 ---

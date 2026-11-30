@@ -26,7 +26,7 @@ workspace.
 | Command | What it does |
 |---|---|
 | `fx` | One `fx advance` pass, then `fx status`. |
-| `fx status` | A table of worktrees (issue, tier, phase, last verify, PR, ship state) and **Waiting on you**: T3 PRs needing `spec-approved`, PRs to review or merge (or their `merge queue` position), `CI red: fx build <n>`, `conflict: fx build <n>`, `behind: update the branch` (when `update_branches = false`), `queued: #n (why)`, failed ships, Blockers, merged PRs to clean. Warns when the installed plugin differs from the clone. |
+| `fx status` | A table of worktrees (issue, tier, phase, last verify, PR, ship state) and **Waiting on you**: T3 PRs needing `spec-approved`, PRs to review or merge (or their `merge queue` position), `CI red: fx build <n>`, `conflict: fx build <n>` (or `conflict: commit or stash in <path>`), `behind: update the branch` (when `update_branches = false`), `queued: #n (why)`, failed ships, Blockers, merged PRs to clean. Warns when the installed plugin differs from the clone. |
 | `fx shape <ref> [--force]` | Refuses a workspace `factory:parent` issue (shape its slices). Checks intake (G6). Then **queues** the issue instead of starting it (`queued: <why>`) when `[authority] max_parallel_sessions` sessions already run in the repo, or when an open change with a lower issue number [shares a file](workflows.md#several-changes-at-once) with it, or that change's files can't be read. `--force` skips the queue; so do a rerun on a worktree that had a session, and GitHub Actions. Waits up to 10 minutes for another `fx shape` or pass on this machine, then refuses. Otherwise it creates the branch and worktree from `origin/HEAD`, writes `answers.md` (replies to Blockers by you or the approver), runs `setup` once, then starts the shape session in the background. Prints `Watch: claude attach <id>`. |
 | `fx build <ref>` | Checks intake again, rewrites `answers.md`, and checks that a spec exists for T1+ (T1: copies the issue's spec block into the worktree; T0: the issue becomes `intent.md`), then starts a fresh build session in the background. |
 | `fx verify [--fast\|--full]` | Runs `.factory/verify` under the machine-wide slots, locks and timeouts, and records the result. |
@@ -195,7 +195,7 @@ flag = "none: <reason>"     # T2/T3: a feature flag name, or none with a reason
 | `factory:parent` | Kickoff in a workspace | **You** | A cross-repo parent issue |
 | `ready` | You or the approver | **You** | G6: build this issue though someone else opened it, or it is in triage |
 | `triage` | You | **You** | G6: never build without `ready` |
-| `factory:conflict` | The merger | The merger (Onboarding) | The PR can't merge with the base: merge the base into its branch and resolve it in the worktree (`fx build <n>` starts a session there, but doesn't tell it about the conflict yet), then `fx ship` removes it; remove it by hand if you pushed the fix without `fx ship` |
+| `factory:conflict` | The merger | The merger (Onboarding) | The PR can't merge with the base: merge the base into its branch and resolve it in the worktree (`fx advance` does it for a worktree on this machine, see [Several changes at once](workflows.md#several-changes-at-once)), then `fx ship` removes it; remove it by hand if you pushed the fix without `fx ship` |
 | `spec-approved` | The approver | Onboarding | Approves a declared-T3 spec on the PR (I7) |
 | `factory` | You | **You** | GitHub surface: build this issue (also the yes to a GitHub-interviewed spec) |
 | `hold` | You | Onboarding | The merger skips this PR (any time before it merges) |
@@ -231,6 +231,7 @@ to the core default. `max_red_stops` and the `max_*` limits are clamped to the r
 | `[integrity] assert`, `skip`, `suppress` | `[]` | Extra regexes added to the core lists (I2) |
 | `[authority] approver` | `""` | Login whose `spec-approved` counts; required for T3 |
 | `[authority] max_parallel_sessions` | 2 (1..8) | fx sessions at once in a repo, on one machine; the rest are queued. A session that waits for your answer counts; one that finished its turn doesn't |
+| `[authority] max_rebuilds` | 1 (0..3) | Repairs of one PR per base commit by `fx advance`: a clean merge it ships, or one build session. 0: none |
 | `[authority] update_branches` | true | `false` (only exactly that): the merger logs `would update #n` and never updates a branch |
 | `[authority] auto_merge_ceiling` | 0 | Highest tier the merger merges; at most 1; -1 for none |
 | `[authority] agents` | `[]` → owner, `claude[bot]`, `factory-agent[bot]` | PR authors the merger accepts |
