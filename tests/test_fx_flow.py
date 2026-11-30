@@ -17,8 +17,11 @@ def issue(n, scope=None, state="OPEN", **kw):  # `gh issue view <n>` as the owne
             "state": state, **kw}
 
 
-def agents(*pairs):  # what `claude agents --json` prints: [(session id, status)]
-    return json.dumps([{"sessionId": s, "status": st, "kind": "background"} for s, st in pairs])
+def agents(*pairs):  # [(stored id, status)] as `claude agents --json` really lists them (2.1.332): fx stores the short id,
+    # `sessionId` is the full one, and a finished session stays listed as status idle, state done
+    live = {"busy": ("busy", "working"), "idle": ("idle", "working")}  # idle but unfinished: still running
+    return json.dumps([{"id": s, "sessionId": f"{s}-53b1-4204-a560-bb9e1b1af7b1", "kind": "background"}
+                       | dict(zip(("status", "state"), live.get(st, ("idle", "done")))) for s, st in pairs])
 
 
 class FlowTest(FactoryTest):
@@ -296,7 +299,7 @@ class Repair(FlowTest):
         self.assertTrue(self.fake.has("git", "push", "-u", "origin", "f/7-thing"))
         self.assertTrue(self.fake.has("gh", "pr", "edit", self.U, "-R", "o/r", "--remove-label", "factory:conflict"))
         st = self.state(wt)
-        self.assertEqual((st["rebuilds"], st["repair"], st["ship"]), ({base: 1}, False, "ok"))
+        self.assertEqual((st["rebuilds"], st["ship"]), ({base: 1}, "ok"))
         self.assertIn("repaired 1", out)
         self.assertNotIn("another fx advance is running", out + err)  # the repair's ship runs no nested pass
 
@@ -339,24 +342,39 @@ class Repair(FlowTest):
         for ch in '<>|&%"':
             self.assertNotIn(ch, prompt)  # claude is a .CMD on Windows
         st = self.state(wt)
-        self.assertEqual((st["rebuilds"], st["phase"], st["stop"], st["repair"]), ({base: 1}, "build", {"blocker_consumed": "h1"}, True))
+        self.assertEqual((st["rebuilds"], st["phase"], st["stop"]), ({base: 1}, "build", {"blocker_consumed": "h1"}))
         code, _, _, launch = self.fx_in(main, self.fake, "advance")  # same base, max_rebuilds = 1: the Blocker stays
         launch.assert_not_called()
         self.assertEqual(self.state(wt)["rebuilds"], {base: 1})
         _, out, _, _ = self.fx_in(main, self.fake, "status")
         self.assertIn("- conflict: fx build 7", out)
 
-    def test_NoSecondRepairBeforeTheFirstShips(self):  # max_rebuilds 3: the label stays on until the repair's ship
+    def test_NoSecondRepairWhileItsSessionLives(self):  # max_rebuilds 3; launch is mocked, so store the id it would
         main, wt = self.setup_pr(cfg='project = "demo"\n[authority]\nmax_rebuilds = 3\n')
         base = self.move_base("src/app.py", "x = 99\n")
         self.fx_in(main, self.fake, "advance")[3].assert_called_once()
-        write(wt / "src" / "app.py", "x = 7\n")
-        git(wt, "commit", "-qam", "resolved")  # the session committed; it still runs verify, not shipped yet
-        code, out, err, launch = self.fx_in(main, self.fake, "advance")
-        self.assertEqual(code, 0, err)
+        fl.save_state(fl.repo_ctx(wt), sessions=["5fc4e1fc"])
+        with self.claude(agents(("5fc4e1fc", "busy"))):  # conflicted files: its work in progress, not the owner's to stash
+            _, out, _, launch = self.fx_in(main, self.fake, "advance")
         launch.assert_not_called()
+        self.assertIn("repair of 7 waits: its session is running", out)
+        self.assertFalse(self.state(wt).get("conflict_dirty"))
+        write(wt / "src" / "app.py", "x = 7\n")
+        git(wt, "commit", "-qam", "resolved")  # committed, still running verify
+        with self.claude(agents(("5fc4e1fc", "busy"))):
+            self.fx_in(main, self.fake, "advance")[3].assert_not_called()
         self.assertEqual(self.state(wt)["rebuilds"], {base: 1})
-        self.assertIn("repaired 0", out)
+
+    def test_DeadRepairIsRetriedOnANewBase(self):  # it ended without shipping: no flag may hold the PR forever
+        main, wt = self.setup_pr()
+        self.move_base("src/app.py", "x = 99\n")
+        self.fx_in(main, self.fake, "advance")[3].assert_called_once()
+        fl.save_state(fl.repo_ctx(wt), sessions=["5fc4e1fc"])
+        git(wt, "merge", "--abort")
+        base = self.move_base("src/app.py", "x = 100\n")
+        with self.claude(agents(("5fc4e1fc", "finished"))):  # listed as idle / done
+            self.fx_in(main, self.fake, "advance")[3].assert_called_once()
+        self.assertEqual(self.state(wt)["rebuilds"][base], 1)
 
     def test_ShipByHandDropsTheLabel(self):  # the owner's `fx build` + `fx ship` (no repair, e.g. max_rebuilds 0)
         for labels in (("factory:conflict",), ()):
@@ -392,10 +410,9 @@ class Repair(FlowTest):
         self.assertEqual(code, 0, err)
         self.assertIn("(conflicted files: none; failing checks: test)", launch.call_args.args[1])
         self.assertEqual(fl.git(wt, "rev-parse", "HEAD"), fl.git(tmp, "rev-parse", "HEAD"))  # took the merger's update
-        self.assertIs(self.state(wt)["repair"], True)  # until its ship
         launch.reset_mock()
         git(main, "update-ref", "refs/remotes/origin/f/7-thing", fl.git(wt, "rev-parse", "HEAD"))  # red, nobody else pushed: C2 only
-        fl.save_state(fl.repo_ctx(wt), rebuilds={}, repair=False)
+        fl.save_state(fl.repo_ctx(wt), rebuilds={})
         self.fx_in(main, self.fake, "advance")
         launch.assert_not_called()
 

@@ -29,16 +29,16 @@ def save_queue(r, entries):  # the save_state pattern: one tmp file per writer, 
         except PermissionError if wait else (): time.sleep(wait)  # noqa: E701
 
 def running(r):
-    """Worktrees with a live session (stored ids against `claude agents --json`), else those mid shape or build."""
+    """The issues whose worktree has a live session (stored ids in `claude agents --json`), else those mid shape or build."""
     if not any(w["state"].get("sessions") for w in r["wts"].values()):
-        return 0
+        return set()
     try:
-        out = subprocess.run([shutil.which("claude") or "claude", "agents", "--json"], capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=60).stdout
-        live = {a["sessionId"] for a in json.loads(out[out.index("["):]) if str(a.get("status") or a.get("state")).lower() not in DONE}
-        return sum(bool(live & set(w["state"].get("sessions", []))) for w in r["wts"].values())
+        out = subprocess.run([shutil.which("claude") or "claude", "agents", "--json"], capture_output=True, encoding="utf-8", errors="replace", timeout=60).stdout
+        live = {s for a in json.loads(out[out.index("["):]) if str(a.get("state") or a.get("status")).lower() not in DONE
+                for s in (a.get("id"), a["sessionId"])}  # --bg prints the short id; a done session stays listed, status idle
+        return {i for i, w in r["wts"].items() if live & set(w["state"].get("sessions", []))}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):  # a preview schema
-        return sum(w["state"].get("phase") in ("shape", "build") and w["state"].get("ship") != "ok" for w in r["wts"].values())
+        return {i for i, w in r["wts"].items() if w["state"].get("phase") in ("shape", "build") and w["state"].get("ship") != "ok"}
 
 def files_of(r, n, tracked):
     """Files issue n may touch: tracked files its spec `scope` matches (none or empty: all, until R1), plus files its
@@ -72,7 +72,7 @@ def overlap(r, n):  # -> (m, file) for the earliest open factory issue below n s
     return next(((m, min(c)) for m in earlier if (c := mine & files_of(r, m, tracked))), None) if (mine := files_of(r, n, tracked)) else None
 
 def why_wait(r, n, k=None):
-    if (k := running(r) if k is None else k) >= (cap := r["cfg"]["authority"]["max_parallel_sessions"]):
+    if (k := len(running(r)) if k is None else k) >= (cap := r["cfg"]["authority"]["max_parallel_sessions"]):
         return f"{k} sessions running (max_parallel_sessions = {cap})"
     return f"waits for #{hit[0]} (overlap: {hit[1]})" if (hit := overlap(r, n)) else None
 
@@ -92,7 +92,7 @@ def start(ctx, n, force):
 def start_queued(r, acts):  # queue order; closed issues drop out; a refused start keeps its entry and says why
     if not (q := load_queue(r)):
         return
-    k = running(r)
+    k = len(running(r))
     for e in list(q):
         iss = fx.gh_json("issue", "view", e["issue"], "-R", r["repo"], "--json", "state")
         if iss["state"] != "OPEN" or str(e["issue"]) in r["wts"] or e.get("parent") and fx.gh_json("issue", "view", e["parent"], "-R", r["repo"], "--json", "state")["state"] != "OPEN":
@@ -127,7 +127,7 @@ def repair(r, acts):
     for i, w in r["wts"].items():
         p, st, path = next((p for p in r["prs"] if p["state"] == "OPEN" and p["url"] == w["state"].get("pr")), None), w["state"], Path(w["path"])
         conflict, red = p and CONFLICT in {lb["name"] for lb in p["labels"]}, p and r.get("red", {}).get(p["url"])
-        if not (conflict or red) or os.environ.get("FACTORY_NEXT") or st.get("repair"):  # repair: its last session hasn't shipped
+        if not (conflict or red) or os.environ.get("FACTORY_NEXT"):
             continue
         if not fetched:
             fetched = fx.run(["git", "fetch", "origin"], main) is not None
@@ -139,16 +139,16 @@ def repair(r, acts):
         base, rb, ctx = fl.git(main, "rev-parse", "origin/HEAD"), dict(st.get("rebuilds") or {}), fl.repo_ctx(path)
         if rb.get(base, 0) >= au["max_rebuilds"]:
             continue  # the Blocker stays the owner's: `conflict: fx build <n>`
+        if i in (k := running(r) if k is None else k) or len(k) >= au["max_parallel_sessions"]:  # before the dirty check: it may be editing
+            print(f"fx advance: repair of {fx.ref_of(r, i)} waits: " + ("its session is running" if i in k else f"{len(k)} sessions running"))
+            continue
         if fl.git(path, "status", "--porcelain", "-uno"):
             fl.save_state(ctx, conflict_dirty=str(path))
-            continue
-        if (k := running(r) if k is None else k) >= au["max_parallel_sessions"]:
-            print(f"fx advance: repair of {fx.ref_of(r, i)} waits: {k} sessions running")
             continue
         if updated:
             fl.git(path, "merge", "--ff-only", f"origin/{b}")
         clean = fl.git(path, "merge", "--no-edit", "origin/HEAD") is not None
-        fl.save_state(ctx, rebuilds=rb | {base: rb.get(base, 0) + 1}, conflict_dirty=None, repair=True)
+        fl.save_state(ctx, rebuilds=rb | {base: rb.get(base, 0) + 1}, conflict_dirty=None)
         acts["repaired"] += 1
         if clean and not red:
             try:
@@ -161,7 +161,7 @@ def repair(r, acts):
         fx.launch(fl.repo_ctx(path), f"Resolve the merge with `{fl.git(main, 'rev-parse', '--abbrev-ref', 'origin/HEAD')}` (conflicted"
                   f" files: {files}; failing checks: {', '.join(map(str, red or [])) or 'none'}). Keep the spec and the locked"
                   " acceptance tests unchanged. Then run `fx ship`.", "build")
-        k += 1
+        k.add(i)
 
 SLICE, MARK = re.compile(r"^\d+\. \[T([0-3])\] (.+?): (.+)$"), "<!-- factory-slices: "
 
