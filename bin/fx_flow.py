@@ -254,6 +254,7 @@ def gate(ctx, key, n, body, force):
     q = load_queue(r)
     if not (e := next((x for x in q if str(x["issue"]) == str(n)), None)):  # queued again: it keeps its place
         q.append(e := {"issue": str(n), "phase": "shape", "queued_at": fl.now(), "force": False})
+    e.pop("parent", None)  # the owner's own start of a slice: its parent's chain doesn't hold it
     e["reason"] = why
     if p := pr_of(r, n):  # so a pass doesn't take this PR for a start made since
         e["pr"] = p["number"]
@@ -275,6 +276,8 @@ def start_queued(r, acts):
             if not iss:
                 q.remove(e)
                 print(f"fx advance: {fx.ref_of(r, n)}: dropped from the queue: closed, or started already")
+            elif e.get("parent") and n not in r.get("go", ()):  # chain() didn't clear it in this pass
+                e["reason"] = f"waits: see #{e['parent']}"
             elif why := why_wait(r, n, iss["body"], k):
                 e["reason"] = why
             else:
@@ -435,7 +438,7 @@ def ship_merge(r, i, base, acts):  # a clean merge; a red verify gives the attem
 SLICE = re.compile(r"^\d+\. \[T([0-3])\] (.+?): (.+)$")
 FILING = 900  # seconds: a part filing is left to the machine at it
 YES = re.compile(r"\W*(ok|yes|go|approved?)\b", re.I)  # a reply that approves a slice list, by its first word (owner, D30)
-LISTED = re.compile(r"approve the slices|Fix `## Slices`", re.I)  # a Blocker that asks about the list: the skill's words, or fx's own
+LISTED = re.compile(r"approve\s+the\s+slices|Fix `## Slices`", re.I)  # a Blocker that asks about the list: the skill's words, or fx's own
 MARK, PROGRESS = "<!-- factory-slices: ", ("<!-- factory:progress -->", "<!-- /factory:progress -->")
 
 def slice_list(text):  # the spec's `## Slices` (exactly that heading), comments aside -> ([[tier, title, done when]], bad lines)
@@ -521,7 +524,7 @@ def file_slices(r, p, iss, text):
         except NO_LIST:
             busy = True
         if busy:
-            fx.refuse(f"a session may be at work in #{p}'s worktree", "wait until it ends its turn")
+            fx.refuse(f"a session may be at work in #{p}'s worktree", "wait until it ends its turn, or stop it (claude stop)")
     fx.intake(r["repo"], p, iss, r["cfg"], "slices")  # G6: the list may have changed since the owner's reply
     cid, m, _, _ = parent_state(r, p)
     if m is None:
@@ -568,7 +571,7 @@ def drop_parent(r, p):  # its shape session and worktree are done; unpushed comm
         if fl.git(w["path"], "log", "-1", "--format=%h", "HEAD", "--not", "--remotes") == "":
             with stay(r):
                 return fx.clean(ctx, str(p), None)
-        print(f"fx slices: kept #{p}'s worktree: it has unpushed commits (git worktree remove {w['path']} drops it)", file=sys.stderr)
+        print(f"fx slices: kept #{p}'s worktree: it has unpushed commits (git worktree remove \"{w['path']}\" drops it)", file=sys.stderr)
     except (fx.Refused, OSError) as e:  # OSError: a file in use
         print(f"fx slices: could not clean #{p}'s worktree: {first_line(e)}", file=sys.stderr)
     for s in w["state"].get("sessions") or []:
@@ -637,13 +640,10 @@ def chain(r, par):
     k, n = todo[0], str(m["slices"][todo[0] - 1])
     q = load_queue(r)
     e = next((e for e in q if str(e["issue"]) == n), None)
-    if n in r["wts"] and r["wts"][n]["path"].is_dir() or pr_of(r, n) or e and not e.get("parent"):
+    there = n in r["wts"] and r["wts"][n]["path"].is_dir()  # without a session, and queued: a start that failed
+    if there and (r["wts"][n]["state"].get("sessions") or not e) or pr_of(r, n) or e and not e.get("parent"):
         print(f"fx advance: the slices of #{p} wait for slice #{n}")
         return
-    at = q.index(e) if e else len(q)
-    if e:  # checked again below: the parent may have a new Blocker since, or the slice a new dependency or tier
-        q.remove(e)
-        save_queue(r, q)
     if asked and not answered:
         print(f"fx advance: the slices of #{p} wait for your reply to its Blocker")
         return
@@ -667,9 +667,10 @@ def chain(r, par):
     if claim[0] != n:
         m["claim"], m["auto"] = [n, here(r)], m["auto"] + 1
         save_marker(r, p, cid, m)  # before it is queued: no other machine starts it
-    q.insert(at, e or {"issue": n, "phase": "shape", "reason": f"slice {k} of {len(ss)} of #{p}", "queued_at": fl.now(),
-                       "force": False, "parent": p})
-    save_queue(r, q)
+    if not e:
+        q.append({"issue": n, "phase": "shape", "reason": f"slice {k} of {len(ss)} of #{p}", "queued_at": fl.now(), "force": False, "parent": p})
+        save_queue(r, q)
+    r.setdefault("go", set()).add(n)  # start_queued starts no other slice: one in the queue is checked again on every pass
 
 def slices(r, acts):  # file what was approved, then move each parent's chain on; one failure never stops the others
     def safely(n, step, *a):

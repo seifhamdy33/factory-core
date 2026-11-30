@@ -195,7 +195,7 @@ title ends at the first `: `; HTML comments are skipped). Shape stops there with
   and be the issue's last Blocker), if its first word is `ok`, `yes`, `go`, `approve` or `approved` (quoted lines don't count). With any T2 or T3 slice, the `slices-approved`
   label, last added by you or the approver after that Blocker (checked in the issue's events). Nothing is filed while a
   session is at work in the parent's worktree. Until then each pass prints `the slices of #p wait for …`.
-  A T2 slice is agreed by its `Done when:` line: its shape session needs no interview.
+  A slice filed as T2 is agreed by its `Done when:` line: its shape session needs no interview. One raised to T2 does.
 - **Filing** (`fx slices <p>`, or `fx advance` once approved) saves the list in a marker comment on the parent
   (`<!-- factory-slices: {...} -->`, yours or the approver's only), labels the parent `factory:parent`, then files one issue
   per slice, titled `<parent title>: <slice title>`, with `Parent: #p`, `Slice k of N`, `Depends on #<previous>` and

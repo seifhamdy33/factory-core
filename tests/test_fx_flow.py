@@ -1,6 +1,6 @@
 """bin/fx_flow.py (D30): the queue of work behind fx shape and fx advance, the merge queue as bare fx shows it, and the
 conflict label's end in fx ship."""
-import argparse, contextlib, io, json, os, re, shutil, subprocess
+import argparse, contextlib, io, json, os, re, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -369,6 +369,8 @@ class Work:
 
 
 class WorkTest(FlowTest):
+    made = {}  # (cfg, files) -> a repo as setup_main leaves it: building one takes about 16 git calls, copying it none
+
     def setUp(self):
         super().setUp()
         self.w = Work()
@@ -380,12 +382,18 @@ class WorkTest(FlowTest):
         self.setUp()
 
     def setup_main(self, cfg='project = "demo"\n', files=("textkit/words.py",)):
+        if kept := self.made.get((cfg, files)):
+            self.main = Path(shutil.copytree(kept, self.tmp / "repo"))
+            return self.main
         main = super().setup_main(cfg)
         for f in files:
             write(main / f, "x\n")
         git(main, "add", "-A")
         git(main, "commit", "-q", "-m", "files")
         self.remote_head(main)
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        unittest.addModuleCleanup(tmp.cleanup)
+        self.made[cfg, files] = shutil.copytree(main, Path(tmp.name) / "repo")
         return main
 
     def add_wt(self, n, changes=None, spec=None, **state):  # a worktree as fx shape leaves it, with committed changes
@@ -3371,12 +3379,89 @@ class Slices(WorkTest):  # item 11
                     self.w.issues["o/r", "100"]["labels"] = [{"name": "tier:T3"}]
                 self.step(listing="[]")
                 self.began()
-                self.assertEqual(self.queue(), [])
+                self.assertEqual(self.queue(), [("100", "waits: see #7")])
                 if what == "dependency":
                     self.w.issues["o/r", "50"]["state"] = "CLOSED"
                     self.step(listing="[]")
                     self.began(100)
                 self.assertEqual(self.marker()["auto"], 1)
+
+    def queued_slice(self, *more):  # slice 100 waits at the cap, then each of `more`
+        self.scene(cfg="max_parallel_sessions = 1\n")
+        self.add_wt(3, sessions=["s3"])
+        for n in more:
+            self.w.issue(n)
+        self.step(listing=agents(("s3", "working")))
+        for n in more:
+            self.go("shape", str(n), listing=agents(("s3", "working")))
+
+    def test_AFailedCheckKeepsItsPlace(self):  # r2 L1: it lost its place, and what start_queued knew of it
+        self.queued_slice(8)
+        self.w.issue(50)
+        self.w.issues["o/r", "100"]["body"] += "Depends on #50\n"
+        q = flow.load_queue({"root": self.main})
+        self.w.fail = {"issue view 50": 1}
+        self.step(listing=agents(("s3", "working")))
+        got = flow.load_queue({"root": self.main})
+        self.assertEqual([x["issue"] for x in got], ["100", "8"])
+        self.assertEqual(got[0]["queued_at"], q[0]["queued_at"])
+
+    def test_TheOwnersShapeOfAQueuedSliceWins(self):  # r2 L2: the next pass undid it
+        self.queued_slice()
+        self.w.issues["o/r", "100"]["labels"] = [{"name": "tier:T3"}]
+        self.go("shape", "100", listing=agents(("s3", "working")))
+        self.step(listing=agents(("s3", "working")))
+        self.assertEqual([n for n, _ in self.queue()], ["100"])
+        self.step(listing="[]")
+        self.began(100)
+
+    def test_AFailedStartIsCheckedAgain(self):  # r2 L3a: a worktree without a session
+        for what in ("blocker", "tier"):
+            with self.subTest(what):
+                self.fresh()
+                self.queued_slice()
+                self.step(listing="[]", launch=fx.Refused("no"))
+                if what == "blocker":
+                    self.w.say(7, "owner", "## Blocker\nwait")
+                else:
+                    self.w.issues["o/r", "100"]["labels"] = [{"name": "tier:T3"}]
+                self.step(listing="[]")
+                self.began()
+                self.w.say(7, "owner", "go")
+                self.w.issues["o/r", "100"]["labels"] = [{"name": "tier:T1"}]
+                self.step(listing="[]")
+                self.began(100)
+
+    def test_AnUnreadableParentStartsNothing(self):  # r2 L3b
+        for pat in (r"issues/7/comments", r"labels=factory:parent"):
+            with self.subTest(pat):
+                self.fresh()
+                self.queued_slice()
+                self.w.fail = {pat: 1}
+                self.step(listing="[]")
+                self.began()
+                self.assertEqual([n for n, _ in self.queue()], ["100"])
+                self.step(listing="[]")
+                self.began(100)
+
+    def test_AReopenedSliceGoesFirst(self):  # r2 L3c: slice 2 was queued while slice 1 was closed
+        self.scene(cfg="max_parallel_sessions = 1\n")
+        self.step()
+        self.done(100)
+        self.w.prs["o/r"] = []
+        self.add_wt(3, sessions=["s3"])
+        self.step(listing=agents(("s3", "working")))
+        self.assertEqual([n for n, _ in self.queue()], ["101"])
+        self.w.issues["o/r", "100"]["state"] = "OPEN"
+        self.step(listing="[]")
+        self.began(100)
+
+    def test_TheListsBlockerMayWrap(self):  # r2 N2
+        self.scene(reply=None)
+        self.w.say(7, "owner", "## Blocker\nPlease approve\nthe slices.")
+        self.w.say(7, "owner", "ok")
+        self.step()
+        self.assertEqual(len(self.filed()), 3, self.err)
 
     def test_AQueuedSliceKeepsItsPlace(self):
         self.scene(cfg="max_parallel_sessions = 1\n")
@@ -3400,6 +3485,26 @@ class Slices(WorkTest):  # item 11
         self.w.say(7, "owner", "## Blocker\nwait")
         self.step(listing=busy)
         self.assertEqual([n for n, _ in self.queue()], ["101"])
+
+    def test_ASliceTheOwnerQueuedGetsNoBlocker(self):  # it is T3, and fx shape is what its Blocker would ask for
+        self.scene(cfg="max_parallel_sessions = 1\n")
+        self.step()
+        self.done(100)
+        self.add_wt(3, sessions=["s3"])
+        self.w.issues["o/r", "101"]["labels"] = [{"name": "tier:T3"}]
+        self.go("shape", "101", listing=agents(("s3", "working")))
+        self.step(listing=agents(("s3", "working")))
+        self.assertEqual(([n for n, _ in self.queue()], self.blockers(), self.marker()["claim"][0]), (["101"], [], "100"))
+
+    def test_ASliceWithAPRElsewhereIsUnderWay(self):  # built on GitHub: no worktree here
+        self.scene()
+        self.step()
+        self.done(100)
+        self.w.pr(9, "f/101-thing")
+        self.step()
+        self.began()
+        self.assertEqual((self.queue(), self.marker()["claim"][0]), ([], "100"))
+        self.assertIn("the slices of #7 wait for slice #101", self.out)
 
     def test_AFileInUseKeepsNoSession(self):  # cr2: an OSError from fx.clean
         self.scene()
