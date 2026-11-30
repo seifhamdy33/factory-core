@@ -496,6 +496,20 @@ class Cap(WorkTest):
                 self.go("shape", "7", listing=json.dumps([row("s3a", *first), row("s3b", *last)]))
                 self.began(*([] if counts else [7]))
 
+    def test_ABlockedSessionThatShippedHoldsNoSlot(self):  # owner: blocked, idle and shipped; a real row stayed so after its ship
+        row = lambda state, status: json.dumps([{"id": "s3", "sessionId": "s3", "kind": "background", "state": state} |  # noqa: E731
+                                                ({"status": status} if status else {})])
+        for state, status, ship, counts in (("blocked", "idle", "ok", False), ("blocked", "idle", None, True), ("blocked", "idle", "running", True),
+                                            ("blocked", "idle", "failed:push", True), ("blocked", "waiting", "ok", True), ("blocked", "busy", "ok", True),
+                                            ("blocked", None, "ok", True), ("working", "idle", "ok", True), (None, "idle", "ok", True)):
+            with self.subTest(state=state, status=status, ship=ship):
+                self.fresh()
+                self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+                self.add_wt(3, sessions=["s3"], phase="build", ship=ship)
+                self.w.issue(7)
+                self.go("shape", "7", listing=row(state, status))
+                self.began(*([] if counts else [7]))
+
     def test_AnInteractiveRowHasNoState(self):  # only `status`, and the owner may have resumed a session by hand
         self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
         self.add_wt(3, sessions=["s3-full"])
@@ -2196,7 +2210,7 @@ class Repair(WorkTest):  # item 10: real git merges; GitHub, claude and ship are
     def test_ALockTimeoutGivesTheAttemptBack(self):  # two repos verifying at once
         self.scene("other.py")
         def locked(a):
-            fl.save_state(fl.repo_ctx(self.wt), ship="failed:lock")
+            fl.save_state(fl.repo_ctx(self.wt), ship="failed:lock", last_verify={"reason": "lock-timeout"})
             fx.refuse("verify --full failed (lock-timeout: lock)", "rerun")
         for _ in range(2):
             self.step(ship=locked)
@@ -2224,7 +2238,7 @@ class Repair(WorkTest):  # item 10: real git merges; GitHub, claude and ship are
         self.scene("other.py", cfg="max_rebuilds = 3\n")
         for stage, left in (("push", 1), ("lock", 1), ("push", 2), ("unit", 2)):
             def ship(a, stage=stage):
-                fl.save_state(fl.repo_ctx(self.wt), ship=f"failed:{stage}")
+                fl.save_state(fl.repo_ctx(self.wt), ship=f"failed:{stage}", last_verify={"reason": "lock-timeout" if stage == "lock" else "failed"})
                 fx.refuse(f"{stage} failed", "x")
             self.step(ship=ship)
             self.assertEqual((len(self.shipped), self.state["rebuilds"]), (1, {self.base: left}), (stage, self.err))
@@ -2388,3 +2402,116 @@ class Repair(WorkTest):  # item 10: real git merges; GitHub, claude and ship are
         fl.git(self.wt, "merge", "--no-edit", "origin/HEAD")
         self.go("status", listing=SPENT)
         self.assertIn("conflict: finish or abort the merge in", self.out)
+
+    def commit(self, rel):
+        write(self.wt / rel, "x\n")
+        git(self.wt, "add", "-A")
+        git(self.wt, "commit", "-q", "-m", rel)
+
+    def test_BlockedWorkIsNeverShipped(self):  # A1: it shipped once, then stopped on red CI with more commits
+        for text, ships in (("## Blocker\nq\n", 0), ("## Blocker (resolved)\nq\n", 1)):
+            with self.subTest(text):
+                self.fresh()
+                self.scene("other.py")
+                self.commit("late.py")
+                write(fl.notes_path(fl.repo_ctx(self.wt)), text)
+                self.step()
+                self.assertEqual((len(self.shipped), len(self.started)), (ships, 1 - ships), self.err)
+
+    def test_AKeptFailureDoesNotShipTheRepairsWork(self):  # A2: the session stopped before its ship; failed:push was the old one's
+        self.scene(ship="failed:push")
+        self.step()
+        self.assertEqual((len(self.started), self.state["ship"]), (1, None), self.err)
+        write(self.wt / "README.md", "both\n")
+        git(self.wt, "commit", "-qam", "resolved")
+        self.move("new.py")
+        self.step()
+        self.assertEqual((len(self.started), self.shipped), (1, []), self.err)
+
+    def test_AFailedLaunchKeepsTheFailure(self):
+        self.scene(ship="failed:push")
+        self.step(launch=fx.Refused("claude --bg did not start"))
+        self.assertEqual((self.state["ship"], self.conflicted()), ("failed:push", ""))
+
+    def test_ASessionStartedSinceTheMergeIsNotShipped(self):  # B: the first ship took an hour; fx build ran meanwhile
+        self.scene("other.py")
+        seen = []
+        real = flow.ship_merge
+        def late(*a):
+            fl.save_state(fl.repo_ctx(self.wt), sessions=["s3", "s9"])
+            seen.append(1)
+            real(*a)
+        with mock.patch.object(flow, "ship_merge", late):
+            self.step(listing=agents(("s9", "working")))
+        self.assertEqual((seen, self.shipped, self.code), ([1], [], 1), self.err)
+        self.assertIn("a session started in it", self.err)
+        self.assertEqual(self.state["ship"], "ok")
+
+    def test_ACheckNamedLockIsNotATimeout(self):  # its attempt is spent, or every pass would verify it again
+        self.scene("other.py")
+        def red(a):
+            fl.save_state(fl.repo_ctx(self.wt), ship="failed:lock", last_verify={"reason": "failed"})
+            fx.refuse("verify --full failed (failed: lock)", "fix it")
+        self.step(ship=red)
+        self.assertEqual(self.state["rebuilds"], {self.base: 1})
+        self.step(ship=red)
+        self.assertEqual((self.shipped, self.started), ([], []))
+
+    def test_TheStateIsReadAgainUnderTheTreesLock(self):  # a hand ship ended after the pass read it
+        self.scene("other.py", ship="running")
+        real, done = flow.lock, []
+        def lock(nxt=None, name="advance"):
+            if name != "advance" and not done:
+                done.append(fl.save_state(fl.repo_ctx(self.wt), ship="ok"))
+            return real(nxt, name)
+        with mock.patch.object(flow, "lock", lock):
+            self.step()
+        self.assertEqual((len(self.shipped), self.started), (1, []), self.err)
+
+    def test_AHeldOrDraftPrHasNoDirtyHint(self):  # no pass will merge it
+        for change in ({"labels": [{"name": "factory:conflict"}, {"name": "hold"}]}, {"isDraft": True}):
+            with self.subTest(change):
+                self.fresh()
+                self.scene()
+                self.w.prs["o/r"][0] |= change
+                write(self.wt / "textkit" / "words.py", "unsaved\n")
+                self.go("status", listing=SPENT)
+                self.assertIn("conflict: fx build 3", self.out)
+
+    def test_AWorktreeWithoutAPrMakesNoLockFile(self):
+        self.scene("other.py")
+        self.add_wt(4)
+        self.step()
+        self.assertEqual([p.name for p in (fl.home() / "locks").glob("tree-*")], ["tree-o-r-3.lock"])
+
+    def test_ABlockedSessionThatShippedDoesNotHoldTheRepair(self):  # real run: its PR's repair waited until `claude stop`
+        for ship, starts in (("ok", 1), ("failed:verify", 0)):
+            with self.subTest(ship):
+                self.fresh()
+                self.scene(ship=ship)
+                self.step(listing=agents(("s3", "blocked")))
+                self.assertEqual(len(self.started), starts, self.out)
+
+
+class ShipHead(FlowTest):
+    def test_CommitsMadeWhileVerifyRanAreNotPushed(self):  # fx build takes no lock: its verify never saw them
+        for late in (True, False):
+            with self.subTest(late):
+                self.tearDown()
+                self.setUp()
+                _, wt, ctx = self.worktree()
+                write(ctx["work"] / "packet.md", tfx.PACKET)
+                fake = FakeRun({"gh pr list": [], "gh pr create": url(67), "gh issue view": {"title": "T"}})
+                def verify(*a):
+                    if late:
+                        write(wt / "late.py", "x\n")
+                        git(wt, "add", "late.py")
+                        git(wt, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "late")
+                    return self.OK
+                with mock.patch.object(fl, "run_verify", verify):
+                    code, _, err, _ = self.fx_in(wt, fake, "ship", "7")
+                self.assertEqual((code, fake.has("git", "push")), (1, False) if late else (0, True), err)
+                if late:
+                    self.assertIn("the branch got commits while verify ran", err)
+                    self.assertEqual(fl.repo_ctx(wt)["state"]["ship"], "failed:head")  # not NOT_RED: no pass ships it
+                    self.assertNotIn("failed:head", flow.NOT_RED)

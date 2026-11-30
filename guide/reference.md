@@ -230,7 +230,7 @@ to the core default. `max_red_stops` and the `max_*` limits are clamped to the r
 | `[integrity] threshold_globs` | jest, vitest, eslint, tsconfig, `.coveragerc`, `.nycrc` | Threshold config (I3) |
 | `[integrity] assert`, `skip`, `suppress` | `[]` | Extra regexes added to the core lists (I2) |
 | `[authority] approver` | `""` | Login whose `spec-approved` counts; required for T3 |
-| `[authority] max_parallel_sessions` | 2 (1..8) | fx sessions at once in a repo, on one machine; the rest are queued. A session that waits for your answer counts; one that finished its turn doesn't |
+| `[authority] max_parallel_sessions` | 2 (1..8) | fx sessions at once in a repo, on one machine; the rest are queued. A session that waits for your answer counts; one that finished its turn doesn't, nor does one that shipped and is listed as `blocked` but idle |
 | `[authority] max_rebuilds` | 1 (0..3) | Repairs of one PR per base commit by `fx advance`: a clean merge it ships, or one build session. 0: none |
 | `[authority] update_branches` | true | `false` (only exactly that): the merger logs `would update #n` and never updates a branch |
 | `[authority] auto_merge_ceiling` | 0 | Highest tier the merger merges; at most 1; -1 for none |

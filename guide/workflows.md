@@ -166,7 +166,8 @@ fight over one resource (a docker stack, a port), name it in `[verify] fast_lock
 - A PR that no longer merges cleanly gets `factory:conflict` and a Blocker. If its worktree is on this machine, the next
   `fx advance` merges the base into it, once per base commit (`max_rebuilds`). A clean merge of work that had shipped is
   verified and shipped. A conflict, a red verify (on the pass after it), or work whose session stopped before shipping
-  gets one build session (it counts against the cap; the issue is checked as `fx build` does). The same goes for a PR
+  (or left an open Blocker) gets one build session (it counts against the cap; the issue is checked as `fx build` does).
+  The pass ships nothing if a session has started there meanwhile. A build session also repairs a PR
   whose checks went red after the merger updated its branch, if nothing else was pushed to it.
   It leaves alone a held or draft PR, and a worktree `fx ship` is working in. With uncommitted changes there it merges
   nothing; a conflicting PR then shows `conflict: commit or stash in <path>` (`finish or abort the merge` if one is open).
