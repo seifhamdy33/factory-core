@@ -120,14 +120,17 @@ def entry(c, k=None):  # one repo as bare fx and fx advance see it; prs: the new
     prs = [p for p in prs or [] if not p.get("isCrossRepository")]  # a fork's PR is not a factory PR
     return {"key": k, "cfg": c["cfg"], "repo": c["repo"], "root": c["root"], "ctx": c, "wts": wts_of(c), "prs": prs, "queued": shown_queue(c)}
 
+def covered(st):  # no session was launched since its last ship began
+    return st.get("ship_launch", n := st.get("launches", 0)) == n
+
 def unfinished(w):  # mid shape or build, by its state
-    return w["state"].get("phase") in ("shape", "build") and w["state"].get("ship") != "ok"
+    return w["state"].get("phase") in ("shape", "build") and not (w["state"].get("ship") == "ok" and covered(w["state"]))
 
 def reship(w):  # a new launch isn't shipped yet; a failed ship stays listed until the next one
     return None if (ship := w["state"].get("ship")) == "ok" else ship
 
 def shipped(w, row):  # it waits for nobody: a session that shipped can stay `blocked` until it is stopped (owner, D30)
-    return row == ("blocked", "idle") and w["state"].get("ship") == "ok"
+    return row == ("blocked", "idle") and w["state"].get("ship") == "ok" and covered(w["state"])
 
 def running(r):
     """The issues with a live session: the stored ids against `claude agents --json`. That is a preview command: if it fails
@@ -314,9 +317,10 @@ def tries(r, w, p):  # the base commit, and whether a repair on it is still allo
     owners = p.get("isDraft") or "hold" in {lb["name"] for lb in p["labels"]}
     return base, not owners and (w["state"].get("rebuilds") or {}).get(base, 0) < r["cfg"]["authority"]["max_rebuilds"]
 
-def blocked(ctx):  # an open Blocker in the session's notes
-    notes = fl.notes_path(ctx)
-    return notes.is_file() and fl.BLOCKER.search(notes.read_text("utf-8", "replace"))
+def cleared(ctx):  # its last session shipped, or nothing a session fixes failed; and no open Blocker: a pass may ship it
+    notes, st = fl.notes_path(ctx), ctx["state"]
+    open_blocker = notes.is_file() and fl.BLOCKER.search(notes.read_text("utf-8", "replace"))
+    return st.get("ship") in ("ok", *NOT_RED) and covered(st) and not open_blocker
 
 def red_update(r, w, p):  # the red checks of a PR whose branch got the base merged in (the merger's update), and no other commit
     b = f"origin/{w['state'].get('branch')}"
@@ -357,7 +361,7 @@ def repair_one(r, i, w, p):
         undo()
         fx.refuse(f"git could not merge {'the base' if own else 'the PR branch'} into {path}", "merge it by hand")
     ship, ctx, spend = str(st.get("ship") or ""), fl.repo_ctx(path), {"rebuilds": spent | {base: spent.get(base, 0) + 1}}
-    if ok and not red and ship in ("ok", *NOT_RED) and not blocked(ctx):  # else a session stopped on it, or its verify was red: a session's work
+    if ok and not red and cleared(ctx):  # else a session stopped on it, or its verify was red: a session's work
         fl.save_state(ctx, **spend)  # spent first: no other pass ships it meanwhile
         return base
     red = red or (ship[7:].split(",") if ok and ship.startswith("failed:") else [])
@@ -396,7 +400,7 @@ def ship_merge(r, i, base, acts):  # a clean merge; a red verify gives the attem
     w, ref = r["wts"][i], fx.ref_of(r, i)
     print(f"fx advance: {ref} merged cleanly: verifying and shipping it (this can take a while)", flush=True)
     try:
-        if i in running({**r, "wts": wts_of(r["ctx"])}):  # started since the merge: the work in it isn't finished
+        if not cleared(fl.repo_ctx(w["path"])) or i in running({**r, "wts": wts_of(r["ctx"])}):  # started since the merge: the work in it isn't finished
             fx.refuse("a session started in it", "it ships when it is done")
         with contextlib.chdir(w["path"]):  # by number, in its own repo
             fx.cmd_ship(argparse.Namespace(id=i, advance=False))
@@ -405,7 +409,7 @@ def ship_merge(r, i, base, acts):  # a clean merge; a red verify gives the attem
         acts["failed"] += 1
         print(f"fx advance: shipping the merge of {ref} failed: {first_line(e)}", file=sys.stderr)
         st = fl.load_json(w["path"] / ".factory" / "work" / i / "state.json", {})
-        timeout = (st.get("last_verify") or {}).get("reason") == "lock-timeout"  # by reason: a check may be named `lock`
+        timeout = st.get("ship") == "failed:lock" and (st.get("last_verify") or {}).get("reason") == "lock-timeout"  # not a check so named
         if str(st.get("ship")).startswith("failed:") and (st["ship"] not in NOT_RED or timeout):  # one attempt back
             fl.save_state(fl.repo_ctx(w["path"]), rebuilds=(st.get("rebuilds") or {}) | {base: st["rebuilds"][base] - 1})
 

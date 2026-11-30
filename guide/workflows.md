@@ -164,10 +164,11 @@ fight over one resource (a docker stack, a port), name it in `[verify] fast_lock
   one update per wake. It doesn't hold back a PR that is already up to date and green, whatever its place; `fx` shows
   the `merge queue` position. A line of its own, exactly `Depends on #m`, in the issue holds a PR until #m is closed.
 - A PR that no longer merges cleanly gets `factory:conflict` and a Blocker. If its worktree is on this machine, the next
-  `fx advance` merges the base into it, once per base commit (`max_rebuilds`). A clean merge of work that had shipped is
-  verified and shipped. A conflict, a red verify (on the pass after it), or work whose session stopped before shipping
-  (or left an open Blocker) gets one build session (it counts against the cap; the issue is checked as `fx build` does).
-  The pass ships nothing if a session has started there meanwhile. A build session also repairs a PR
+  `fx advance` merges the base into it, once per base commit (`max_rebuilds`). A clean merge is verified and shipped if
+  the work had shipped, or its ship failed at something no session fixes (the packet, the push, the label, the verify
+  lock, a missing verify script). A conflict, a red verify (on the pass after it), or work whose last session stopped
+  before shipping or left an open Blocker gets one build session (it counts against the cap; the issue is checked as
+  `fx build` does). The pass ships nothing if a session was started there since the merge. A build session also repairs a PR
   whose checks went red after the merger updated its branch, if nothing else was pushed to it.
   It leaves alone a held or draft PR, and a worktree `fx ship` is working in. With uncommitted changes there it merges
   nothing; a conflicting PR then shows `conflict: commit or stash in <path>` (`finish or abort the merge` if one is open).
@@ -245,7 +246,8 @@ it). It reports the problem under `## Spec issues` in its notes and packet. To f
    writes new tests and a new `spec_commit`. Don't edit the locked test in the build worktree.
 
 ## Ship or verify failed
-- `fx status` names the failed stage (`failed:packet`, `failed:<check>`, `failed:push`).
+- `fx status` names the failed stage (`failed:packet`, `failed:<check>`, `failed:push`; `failed:head`: the branch got
+  commits while verify ran, so nothing was pushed: rerun `fx ship` when nothing else works in the worktree).
 - Usually the build session is still on it: it ran `fx ship` and fixes what failed. Check with `claude attach`.
 - If the session has ended: fix the cause, or `fx build <n>` to start a fresh build that picks up from the notes,
   then it ships again.

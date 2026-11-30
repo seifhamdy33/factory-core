@@ -258,7 +258,7 @@ def cmd_ship(a):
 
 def ship(w, n):
     cfg, work, t, stage = w["cfg"], w["work"], int(w["state"].get("tier", 1)), "packet"
-    pr = open_pr(w)
+    pr, seen = open_pr(w), w["state"].get("launches", 0)  # D30: a session launched from now on isn't covered by this ship
     try:
         text = (work / "packet.md").read_text("utf-8") if (work / "packet.md").is_file() else ""
         if probs := (fl.packet_check(text, cfg, t) if text else ["no packet.md"]):
@@ -290,9 +290,9 @@ def ship(w, n):
         if pr and flow.CONFLICT in {lb["name"] for lb in (open_pr(w) or pr).get("labels") or []}:
             run(["gh", "pr", "edit", url, *repo, "--remove-label", flow.CONFLICT], w["root"])
     except Refused:
-        fl.save_state(w, ship=f"failed:{stage}")
+        fl.save_state(w, ship=f"failed:{stage}", ship_launch=seen)
         raise
-    fl.save_state(w, pr=url, ship="ok")
+    fl.save_state(w, pr=url, ship="ok", ship_launch=seen)
     ledger(w, url)
     print(url)
     print(f"Next: as {cfg['authority']['approver'] or 'the approver'}, review the spec on {url} and add label {LABEL}."

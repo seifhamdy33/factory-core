@@ -2238,7 +2238,7 @@ class Repair(WorkTest):  # item 10: real git merges; GitHub, claude and ship are
         self.scene("other.py", cfg="max_rebuilds = 3\n")
         for stage, left in (("push", 1), ("lock", 1), ("push", 2), ("unit", 2)):
             def ship(a, stage=stage):
-                fl.save_state(fl.repo_ctx(self.wt), ship=f"failed:{stage}", last_verify={"reason": "lock-timeout" if stage == "lock" else "failed"})
+                fl.save_state(fl.repo_ctx(self.wt), ship=f"failed:{stage}", last_verify={"reason": "lock-timeout" if stage == "lock" else "fail"})
                 fx.refuse(f"{stage} failed", "x")
             self.step(ship=ship)
             self.assertEqual((len(self.shipped), self.state["rebuilds"]), (1, {self.base: left}), (stage, self.err))
@@ -2450,8 +2450,8 @@ class Repair(WorkTest):  # item 10: real git merges; GitHub, claude and ship are
     def test_ACheckNamedLockIsNotATimeout(self):  # its attempt is spent, or every pass would verify it again
         self.scene("other.py")
         def red(a):
-            fl.save_state(fl.repo_ctx(self.wt), ship="failed:lock", last_verify={"reason": "failed"})
-            fx.refuse("verify --full failed (failed: lock)", "fix it")
+            fl.save_state(fl.repo_ctx(self.wt), ship="failed:lock", last_verify={"reason": "fail"})
+            fx.refuse("verify --full failed (fail: lock)", "fix it")
         self.step(ship=red)
         self.assertEqual(self.state["rebuilds"], {self.base: 1})
         self.step(ship=red)
@@ -2492,8 +2492,76 @@ class Repair(WorkTest):  # item 10: real git merges; GitHub, claude and ship are
                 self.step(listing=agents(("s3", "blocked")))
                 self.assertEqual(len(self.started), starts, self.out)
 
+    def test_ASessionStartedAndEndedSinceTheMergeIsNotShipped(self):  # fx build took no lock, and its session stopped halfway
+        for what, late in (("ended", {"sessions": ["s3", "s9"], "ship": None}), ("no session id", {"ship": None}),
+                           ("a kept failure", {"sessions": ["s3", "s9"], "ship": "failed:push"})):
+            with self.subTest(what):
+                self.fresh()
+                self.scene("other.py", ship="failed:push", launches=2, ship_launch=2)
+                real = flow.ship_merge
+                def then(*a):
+                    fl.save_state(fl.repo_ctx(self.wt), launches=3, **late)
+                    real(*a)
+                with mock.patch.object(flow, "ship_merge", then):
+                    self.step(listing=agents(("s3", "done"), ("s9", "done")))
+                self.assertEqual((self.shipped, self.code), ([], 1), self.err)
+                self.assertIn("a session started in it", self.err)
+
+    def test_AShipSpeaksOnlyForTheSessionsBeforeIt(self):  # one was launched while it verified, or after it (fx build keeps failed:push)
+        for ship in ("ok", "failed:push", "failed:lock"):
+            for launches, started in ((2, 0), (3, 1)):
+                with self.subTest(ship=ship, launches=launches):
+                    self.fresh()
+                    self.scene("other.py", ship=ship, launches=launches, ship_launch=2)
+                    self.step()
+                    self.assertEqual((len(self.started), len(self.shipped)), (started, 1 - started), self.err)
+
+    def test_AnOldTimeoutGivesNothingBack(self):  # failed:packet comes before the verify: every pass would ship it again
+        self.scene("other.py", last_verify={"reason": "lock-timeout"})
+        for stage in ("packet", "push", "label"):
+            with self.subTest(stage):
+                def failed(a, stage=stage):
+                    fl.save_state(fl.repo_ctx(self.wt), ship=f"failed:{stage}")
+                    fx.refuse(f"{stage} failed", "x")
+                self.fresh()
+                self.scene("other.py", last_verify={"reason": "lock-timeout"})
+                self.step(ship=failed)
+                self.assertEqual(self.state["rebuilds"], {self.base: 1})
+                self.step(ship=failed)
+                self.assertEqual((self.shipped, self.started), ([], []))
+
 
 class ShipHead(FlowTest):
+    def ships(self, meanwhile, res=None):
+        self.tearDown()
+        self.setUp()
+        _, wt, ctx = self.worktree()
+        write(ctx["work"] / "packet.md", tfx.PACKET)
+        fl.save_state(ctx, launches=2, sessions=["s7"], phase="build")
+        fake = FakeRun({"gh pr list": [], "gh pr create": url(67), "gh issue view": {"title": "T"}})
+        def verify(*a):
+            fl.save_state(fl.repo_ctx(wt), **meanwhile)
+            return res or self.OK
+        with mock.patch.object(fl, "run_verify", verify):
+            self.fx_in(wt, fake, "ship", "7")
+        return {"path": wt, "state": fl.repo_ctx(wt)["state"]}
+
+    def test_ItRecordsTheLaunchesItCovers(self):
+        for meanwhile, covers in (({}, True), ({"launches": 3, "sessions": ["s7", "s8"], "ship": None}, False)):
+            for res, ship in ((None, "ok"), ({**self.OK, "ok": False, "failed": ["lock"], "reason": "lock-timeout", "tail": ""}, "failed:lock")):
+                with self.subTest(meanwhile=meanwhile, ship=ship):
+                    w = self.ships(meanwhile, res)
+                    self.assertEqual((w["state"]["ship"], w["state"]["ship_launch"]), (ship, 2))
+                    self.assertEqual(bool(flow.cleared(fl.repo_ctx(w["path"]))), covers)
+                    self.assertEqual(flow.shipped(w, ("blocked", "idle")), covers and ship == "ok")
+                    self.assertEqual(flow.unfinished(w), not (covers and ship == "ok"))  # else its worktree could be cleaned under it
+
+    def test_AFailureBeforeTheVerifyRecordsThemToo(self):
+        _, wt, ctx = self.worktree()
+        fl.save_state(ctx, launches=2, sessions=["s7"], phase="build")
+        self.fx_in(wt, FakeRun({"gh pr list": []}), "ship", "7")
+        self.assertEqual([fl.repo_ctx(wt)["state"][k] for k in ("ship", "ship_launch")], ["failed:packet", 2])
+
     def test_CommitsMadeWhileVerifyRanAreNotPushed(self):  # fx build takes no lock: its verify never saw them
         for late in (True, False):
             with self.subTest(late):
