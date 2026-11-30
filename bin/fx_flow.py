@@ -400,8 +400,8 @@ def ship_merge(r, i, base, acts):  # a clean merge; a red verify gives the attem
     w, ref = r["wts"][i], fx.ref_of(r, i)
     print(f"fx advance: {ref} merged cleanly: verifying and shipping it (this can take a while)", flush=True)
     try:
-        if not cleared(fl.repo_ctx(w["path"])) or i in running({**r, "wts": wts_of(r["ctx"])}):  # started since the merge: the work in it isn't finished
-            fx.refuse("a session started in it", "it ships when it is done")
+        if i in running({**r, "wts": wts_of(r["ctx"])}) or not cleared(fl.repo_ctx(w["path"])):  # started since the merge: the work in it isn't finished
+            fx.refuse("a session started in it, or left a Blocker", "it ships when that is done")
         with contextlib.chdir(w["path"]):  # by number, in its own repo
             fx.cmd_ship(argparse.Namespace(id=i, advance=False))
         acts["repaired"] += 1

@@ -2507,6 +2507,30 @@ class Repair(WorkTest):  # item 10: real git merges; GitHub, claude and ship are
                 self.assertEqual((self.shipped, self.code), ([], 1), self.err)
                 self.assertIn("a session started in it", self.err)
 
+    def test_ASessionCountedWhileTheListingRanIsSeen(self):  # `claude agents` takes seconds: the state is read after it
+        self.scene("other.py", launches=2, ship_launch=2)
+        real, ships = flow.running, flow.ship_merge
+        def slow(r):
+            got = real(r)
+            fl.save_state(fl.repo_ctx(self.wt), launches=3, ship=None)
+            return got
+        def then(*a):
+            with mock.patch.object(flow, "running", slow):
+                ships(*a)
+        with mock.patch.object(flow, "ship_merge", then):
+            self.step()
+        self.assertEqual((self.shipped, self.code), ([], 1), self.err)
+
+    def test_AStateFromBeforeTheCountKeepsItsMeaning(self):
+        for ship, shipped in (("ok", 1), ("failed:push", 1), (None, 0)):
+            with self.subTest(ship):
+                self.fresh()
+                self.scene("other.py", ship=ship, launches=2)
+                self.step()
+                self.assertEqual((len(self.shipped), len(self.started)), (shipped, 1 - shipped), self.err)
+                st = {"phase": "build", "ship": ship, "launches": 2}
+                self.assertEqual((flow.unfinished({"state": st}), flow.shipped({"state": st}, ("blocked", "idle"))), (ship != "ok", ship == "ok"))
+
     def test_AShipSpeaksOnlyForTheSessionsBeforeIt(self):  # one was launched while it verified, or after it (fx build keeps failed:push)
         for ship in ("ok", "failed:push", "failed:lock"):
             for launches, started in ((2, 0), (3, 1)):
@@ -2517,7 +2541,6 @@ class Repair(WorkTest):  # item 10: real git merges; GitHub, claude and ship are
                     self.assertEqual((len(self.started), len(self.shipped)), (started, 1 - started), self.err)
 
     def test_AnOldTimeoutGivesNothingBack(self):  # failed:packet comes before the verify: every pass would ship it again
-        self.scene("other.py", last_verify={"reason": "lock-timeout"})
         for stage in ("packet", "push", "label"):
             with self.subTest(stage):
                 def failed(a, stage=stage):
