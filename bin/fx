@@ -246,6 +246,17 @@ def cmd_verify(a):
 
 def cmd_ship(a):
     w, n, _ = worktree_ctx(a.id)
+    with flow.lock(name=flow.tree_lock(w["repo"], n)) as ok:  # D30: no pass merges into it while its verify runs
+        if not ok:
+            refuse("another fx is shipping this worktree or merging into it", f"rerun fx ship {n} when it is done")
+        ship(w, n)
+    try:  # D30: a finished ship may free a slot for a queued issue (a repair's ship is already part of a pass)
+        if getattr(a, "advance", True):
+            flow.advance(main_root(w["root"]))
+    except Exception as e:  # noqa: BLE001 (the ship itself succeeded)
+        print(f"fx ship: shipped, but fx advance failed: {flow.first_line(e)}", file=sys.stderr)
+
+def ship(w, n):
     cfg, work, t, stage = w["cfg"], w["work"], int(w["state"].get("tier", 1)), "packet"
     pr = open_pr(w)
     try:
@@ -282,11 +293,6 @@ def cmd_ship(a):
     print(url)
     print(f"Next: as {cfg['authority']['approver'] or 'the approver'}, review the spec on {url} and add label {LABEL}."
           if t >= 3 else "Next: wait for CI; fx lists the PR under Waiting on you.")
-    try:  # D30: a finished ship may free a slot for a queued issue (a repair's ship is already part of a pass)
-        if getattr(a, "advance", True):
-            flow.advance(main_root(w["root"]))
-    except Exception as e:  # noqa: BLE001 (the ship itself succeeded)
-        print(f"fx ship: shipped, but fx advance failed: {flow.first_line(e)}", file=sys.stderr)
 
 def cmd_ledger(a):
     ctx = fl.repo_ctx(".")

@@ -164,17 +164,20 @@ fight over one resource (a docker stack, a port), name it in `[verify] fast_lock
   one update per wake. It doesn't hold back a PR that is already up to date and green, whatever its place; `fx` shows
   the `merge queue` position. A line of its own, exactly `Depends on #m`, in the issue holds a PR until #m is closed.
 - A PR that no longer merges cleanly gets `factory:conflict` and a Blocker. If its worktree is on this machine, the next
-  `fx advance` merges the base into it, once per base commit (`max_rebuilds`). A clean merge is verified and shipped.
-  A conflict, or a red verify on the pass after it, gets one build session (it counts against the cap). The same goes
-  for a PR whose checks went red after the merger updated its branch. With uncommitted changes there it merges nothing
-  and shows `conflict: commit or stash in <path>`. Otherwise `fx` shows `conflict: fx build <n>` until it is resolved.
+  `fx advance` merges the base into it, once per base commit (`max_rebuilds`). A clean merge of work that had shipped is
+  verified and shipped. A conflict, a red verify (on the pass after it), or work whose session stopped before shipping
+  gets one build session (it counts against the cap; the issue is checked as `fx build` does). The same goes for a PR
+  whose checks went red after the merger updated its branch, if nothing else was pushed to it.
+  It leaves alone a held or draft PR, and a worktree `fx ship` is working in. With uncommitted changes there it merges
+  nothing; a conflicting PR then shows `conflict: commit or stash in <path>` (`finish or abort the merge` if one is open).
+  Otherwise `fx` shows `conflict: fx build <n>` until it is resolved.
 - A PR whose CI is red shows `CI red: fx build <n>` under Waiting on you.
 
 ---
 
 ## See where everything is
 ```sh
-fx            # one fx advance pass (cleans merged worktrees, starts queued changes), then status
+fx            # one fx advance pass (cleans merged worktrees, repairs conflicts, starts queued changes), then status
 fx status     # status only
 ```
 The table shows each worktree's issue, tier, phase, last verify, PR and ship state. **Waiting on you** lists T3 PRs
