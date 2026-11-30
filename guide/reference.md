@@ -31,8 +31,8 @@ workspace.
 | `fx build <ref>` | Checks intake again, rewrites `answers.md`, and checks that a spec exists for T1+ (T1: copies the issue's spec block into the worktree; T0: the issue becomes `intent.md`), then starts a fresh build session in the background. |
 | `fx verify [--fast\|--full]` | Runs `.factory/verify` under the machine-wide slots, locks and timeouts, and records the result. |
 | `fx ship [n]` | Checks the packet, refuses uncommitted changes to tracked files, runs `verify --full`, refuses if the branch got commits meanwhile (`failed:head`), pushes, opens the PR (labelled `tier:T<n>`; the label must exist) or updates its body (packet, then the head SHA and the `verify --full` lines, then `Closes #n`), writes the ledger row, then runs one `fx advance` pass (the session that shipped still counts as running, so its own slot frees later). It removes `factory:conflict` if the PR has it. The gates own the PR's tier label after that. |
-| `fx advance` | One pass over the repo, or over every workspace repo (the root's own too): cleans merged worktrees, repairs conflicting PRs ([how](workflows.md#several-changes-at-once); a clean merge runs a full verify and pushes, so a pass, also the one of bare `fx` or after `fx ship`, can take that long). It cleans a worktree only when its tree is clean (one with uncommitted changes, or commits GitHub never got, stays and is listed), drops queued issues that were closed or already started (it says which), and starts the rest in order while there is room. One whose start it can't be sure of (`claude --bg` gave no session id) leaves the queue, is reported and isn't started again: look in `claude agents`, then `fx shape <n>` if it isn't there. Safe to rerun: a second one at the same time skips (`another fx is starting or advancing work`). One issue's or repo's failure never stops the others; exit code 1 when a repo failed. Does nothing on GitHub Actions. |
-| `fx slices <ref>` | Files the slices listed under [`## Slices`](#slices) in the issue's spec and starts slice 1: running it is your approval, so it refuses in a factory session and on GitHub Actions. Checks intake (G6). Refuses a closed issue, one without a list, and a `factory:parent` that has no marker of yours or the approver's (`is a factory:parent already`). A bad line, or more than `max_slices` slices, also gets one Blocker on the issue. Safe to rerun. `fx advance` does the same once the list is approved. |
+| `fx advance` | One pass over the repo, or over every workspace repo (the root's own too): cleans merged worktrees, repairs conflicting PRs ([how](workflows.md#several-changes-at-once); a clean merge runs a full verify and pushes, so a pass, also the one of bare `fx` or after `fx ship`, can take that long). It cleans a worktree only when its tree is clean (one with uncommitted changes, or commits GitHub never got, stays and is listed), drops queued issues that were closed or already started (it says which), and starts the rest in order while there is room. One whose start it can't be sure of (`claude --bg` gave no session id) leaves the queue, is reported and isn't started again: look in `claude agents`, then `fx shape <n>` if it isn't there. Safe to rerun: a second one at the same time skips (`another fx is starting or advancing work`). One issue's or repo's failure never stops the others; exit code 1 when a repo failed. Does nothing on GitHub Actions. It also files approved [slices](#slices) and moves each parent's chain on: it edits the parent's body and closes it at the end. |
+| `fx slices <ref>` | Files the slices listed under [`## Slices`](#slices) in the issue's spec and starts slice 1: running it is your approval, so it refuses while a session is at work in the issue's worktree (or `claude agents` fails), under `FACTORY_PHASE`, and on GitHub Actions. Checks intake (G6). Refuses a closed issue, one without a list, and a `factory:parent` that has no marker of yours or the approver's (`is a factory:parent already`). A bad line, or more than `max_slices` slices, also gets one Blocker on the issue. Safe to rerun. `fx advance` does the same once the list is approved. |
 | `fx watch [--every 5m]` | `fx advance` in a loop (`90s`, `5m`, `1h`; 10s to 24h), one line per pass. A failed pass is printed and the loop goes on. Ctrl-C stops it. |
 | `fx clean <ref>` | Only when GitHub shows the PR merged: updates the ledger row, archives notes and `packet.md`, stops the sessions `fx` started, removes the worktree and branch. |
 | `fx ledger --pr <url>` | Rewrites this worktree's ledger row by hand. |
@@ -191,21 +191,24 @@ flag = "none: <reason>"     # T2/T3: a feature flag name, or none with a reason
 ## Slices
 A spec too big for one PR lists its slices under exactly `## Slices`, one line each: `1. [T1] <title>: <done when>` (the
 title ends at the first `: `; HTML comments are skipped). Shape stops there with a Blocker asking you to approve them.
-- **Approval:** when every slice is T0/T1, the last reply by you or the approver after that Blocker, if its first word is
-  `ok`, `yes`, `go`, `approve` or `approved` (quoted lines don't count). With any T2 or T3 slice, the `slices-approved`
+- **Approval:** when every slice is T0/T1, the last reply by you or the approver after that Blocker (it must say `approve the slices`
+  and be the issue's last Blocker), if its first word is `ok`, `yes`, `go`, `approve` or `approved` (quoted lines don't count). With any T2 or T3 slice, the `slices-approved`
   label, last added by you or the approver after that Blocker (checked in the issue's events). Nothing is filed while a
-  session is at work in the parent's worktree. Until then each pass prints `the slices of #p wait for approval: …`.
+  session is at work in the parent's worktree. Until then each pass prints `the slices of #p wait for …`.
+  A T2 slice is agreed by its `Done when:` line: its shape session needs no interview.
 - **Filing** (`fx slices <p>`, or `fx advance` once approved) saves the list in a marker comment on the parent
   (`<!-- factory-slices: {...} -->`, yours or the approver's only), labels the parent `factory:parent`, then files one issue
   per slice, titled `<parent title>: <slice title>`, with `Parent: #p`, `Slice k of N`, `Depends on #<previous>` and
   `Done when: …` lines and a `tier:Tk` label, linked as a sub-issue. It can be resumed from any machine (15 minutes after
   another one stopped in it) and never files a slice twice; a later edit of the list changes nothing. The parent's shape
-  worktree is cleaned, unless it has commits that aren't pushed (`kept #p's worktree`, phase `sliced`).
+  worktree is cleaned, unless it has commits that aren't pushed (`kept #p's worktree`, phase `sliced`). A marker without the
+  `factory:parent` label (a failure between the two) is only found from its worktree, or by `fx slices <p>`.
 - **The chain** (each `fx advance`): the next slice that is open and has no merged PR is queued once its dependencies are
-  closed and the parent has no unanswered Blocker. It stops with one Blocker on the parent at `slice k is T3: run its
-  interview` (`fx shape` starts it), `slice k computed T<x>` (a merged slice's tier rose above its label) and `continue? N
+  closed and the parent has no unanswered Blocker (checked again on each pass until it starts). It stops with one Blocker on the parent at `slice k is T3: run its
+  interview` (run `fx shape`, then reply), `slice k computed T<x>` (a merged slice's tier rose above its label) and `continue? N
   slices ran unattended` (`max_auto_slices`; slice 1 counts). Any reply goes on; one to `continue?` resets that count. A
-  slice started on another machine is left to it (`started on another machine`). The parent body gets a progress
+  slice started on another machine is left to it (`started on another machine`); one you started there by hand counts
+  once it has a PR. The parent body gets a progress
   checklist; when no slice is left, fx posts `## Slices done` and closes the parent. A slice you close counts as done;
   closing the parent drops its queued slices.
 

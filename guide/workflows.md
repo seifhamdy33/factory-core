@@ -116,7 +116,7 @@ of tests, one line per slice (`1. [T1] word count: words() counts words`), each 
    and starts slice 1.
 3. Each slice runs as a normal change: its own shape, build and PR. When one merges, the next starts by itself, and
    the parent's checklist ticks it off.
-4. The chain stops and asks you on the parent when the next slice is T3 (start it yourself with `fx shape <slice>`),
+4. The chain stops and asks you on the parent when the next slice is T3 (run `fx shape <slice>`, then reply),
    when a merged slice's tier came out higher than its label, and after `max_auto_slices` (3) slices in a row
    (`continue?`). Reply with anything to go on. Every pass prints what a parent waits for.
 5. When the last slice is done, fx comments `## Slices done` and closes the parent. To stop early, close the parent:
