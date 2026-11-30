@@ -1,5 +1,7 @@
-"""fx_flow: the merge queue as fx shows it (spec: merge order; D30): red checks (C2), conflicts and queue positions."""
-import sys
+"""fx_flow (D30): the queue of work and `fx advance` (parallel sessions, overlap), then the merge queue as fx shows it
+(red checks (C2), conflicts, positions). A pass is safe to rerun: its state is in queue.json, state.json and on GitHub."""
+import contextlib, json, os, re, shutil, subprocess, sys, time
+from pathlib import Path
 from urllib.parse import quote
 
 import factory_lib as fl
@@ -13,6 +15,336 @@ class _Fx:  # bin/fx's live globals (fx sets `g`), so a test's mock.patch.object
 fx = _Fx()
 RED = {"FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "CANCELLED", "ACTION_REQUIRED", "STALE"}  # as the merger
 CONFLICT = "factory:conflict"
+DONE = {"finished", "stopped", "exited", "done", "completed", "failed"}  # a session's state
+LOCK_WAIT = 600  # seconds: a start holds the lock while its setup command runs
+
+@contextlib.contextmanager
+def lock(nxt=None):
+    """The machine lock of every start and pass: one at a time. A command (nxt) waits for it, then refuses; a pass doesn't wait."""
+    (d := fl.home() / "locks").mkdir(parents=True, exist_ok=True)
+    fd = fl._try_lock(d / "advance.lock")  # noqa: SLF001 (the verify-slot lock; a killed process frees it)
+    if fd is None and nxt:
+        print("fx: waiting for another fx to finish its start or pass", file=sys.stderr, flush=True)
+        end = time.monotonic() + LOCK_WAIT
+        while fd is None and time.monotonic() < end:
+            time.sleep(0.2)
+            fd = fl._try_lock(d / "advance.lock")  # noqa: SLF001
+        if fd is None:
+            fx.refuse("another fx is still starting or advancing work on this machine", nxt)
+    try:
+        yield fd is not None
+    finally:
+        if fd is not None:
+            fl._lk(fd, False)  # noqa: SLF001
+            os.close(fd)
+
+def queue_file(r):
+    return fx.main_root(r["root"]) / ".factory" / "work" / "queue.json"
+
+def load_queue(r):  # an unreadable one is refused: the next save would lose its entries
+    p, text = queue_file(r), ""
+    for wait in [0.05] * 40 + [0]:  # Windows: another fx may be replacing it
+        try:
+            text = p.read_text("utf-8-sig")  # an editor may have added a BOM
+            break
+        except FileNotFoundError:
+            return []
+        except UnicodeDecodeError:
+            break
+        except OSError as e:
+            if not wait:
+                fx.refuse(f"{p} can't be read: {e}", "rerun; it may be in use")
+            time.sleep(wait)
+    try:
+        q = json.loads(text)
+        if isinstance(q, list) and all(int(e["issue"]) and "reason" in e for e in q):
+            return q
+    except (ValueError, TypeError, KeyError):
+        pass
+    return fx.refuse(f"{p} is unreadable", "fix or delete it (issues that only wait there must be shaped again)")
+
+def save_queue(r, entries):  # atomic, as save_state: a reader never sees half a file
+    (p := queue_file(r)).parent.mkdir(parents=True, exist_ok=True)
+    (tmp := p.with_name(f"queue.json.{os.getpid()}.tmp")).write_text(json.dumps(entries, indent=2), "utf-8")
+    for wait in [0.05] * 40 + [0]:  # Windows: a reader may hold it for a moment
+        try:
+            return os.replace(tmp, p)
+        except PermissionError:
+            if not wait:
+                raise
+            time.sleep(wait)
+
+def unqueue(r, n):  # n was started by hand
+    q = load_queue(r)
+    if n in (listed := [str(e["issue"]) for e in q]):
+        save_queue(r, [e for e, i in zip(q, listed) if i != n])
+
+def members(cwd=".", every=False):  # [(key, ctx)]: the repo, or the workspace's; every: also those not in `order`, and the root's own
+    ctx = fl.repo_ctx(cwd)
+    if not ctx or not ctx["cfg"]:
+        return fx.refuse("not in a github.com repo, or a workspace with .factory/config.toml", "cd into one")
+    ws = ctx["cfg"].get("workspace")
+    out, keys = [], (ws.get("order") or list(ws["repos"])) if ws else []
+    for k in dict.fromkeys([*keys, *(k for k, v in ws["repos"].items() if "path" in v)] if ws and every else keys):
+        try:
+            c = fl.repo_ctx(ctx["root"] / ws["repos"][k]["path"])
+        except (OSError, ValueError, KeyError) as e:  # not cloned here, a broken config, a typo in order: the others go on
+            print(f"fx: workspace repo {k} skipped: {e}", file=sys.stderr)
+            continue
+        if c and c["cfg"]:
+            out.append((k, c))
+    if not ws or every and ctx["repo"] and ctx["root"] not in [c["root"] for _, c in out]:
+        out.append((None, ctx))
+    return out
+
+def wts_of(c):  # {issue: {path, state}}
+    return {i: {"path": p, "state": fl.load_json(p / ".factory" / "work" / i / "state.json", {})} for i, p in fx.worktrees(c).items()}
+
+def starts(c, n):  # what a start of n changes
+    st = wts_of(c).get(str(n), {"state": {}})["state"]
+    return st.get("sessions") or [], st.get("launches", 0)
+
+def shown_queue(c):  # for display: another fx may be writing it
+    try:
+        return load_queue(c)
+    except fx.Refused as e:
+        print(f"fx: {first_line(e)}", file=sys.stderr)
+        return []
+
+def entry(c, k=None):  # one repo as bare fx and fx advance see it; prs: the newest 100, open or not
+    prs = fx.gh_json("pr", "list", "-R", c["repo"], "--state", "all", "--limit", "100", "--json", fx.PR_FIELDS) if c["repo"] else []
+    prs = [p for p in prs or [] if not p.get("isCrossRepository")]  # a fork's PR is not a factory PR
+    return {"key": k, "cfg": c["cfg"], "repo": c["repo"], "root": c["root"], "ctx": c, "wts": wts_of(c), "prs": prs, "queued": shown_queue(c)}
+
+def unfinished(w):  # mid shape or build, by its state
+    return w["state"].get("phase") in ("shape", "build") and w["state"].get("ship") != "ok"
+
+def reship(w):  # a new launch isn't shipped yet; a failed ship stays listed until the next one
+    return None if (ship := w["state"].get("ship")) == "ok" else ship
+
+def running(r):
+    """The issues with a live session: the stored ids against `claude agents --json`. That is a preview command: if it fails
+    or its rows changed, the issues with a session whose state says they are mid shape or build."""
+    if not any(w["state"].get("sessions") for w in r["wts"].values()):
+        return set()
+    try:
+        out = subprocess.run([shutil.which("claude") or "claude", "agents", "--json"], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=60).stdout
+        live = {s for a in json.loads(out[out.index("["):]) if str(a.get("state") or a.get("status")).lower() not in DONE
+                # --bg prints the short id, which only background rows have; an ended session stays listed
+                for s in (a.get("sessionId"), a.get("id") if a.get("kind") == "interactive" else a["id"])}
+        return {i for i, w in r["wts"].items() if live & set(w["state"].get("sessions") or [])}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        return {i for i, w in r["wts"].items() if w["state"].get("sessions") and unfinished(w)}
+
+def redone(r, i, w):  # its PR ended, and a session is at work on it again
+    return unfinished(w) and i in running(r)
+
+def open_list(r):  # the whole list: gh gives 30 rows unless told, and entry() has the newest 100 of every state
+    return "pr", "list", "-R", r["repo"], "--state", "open", "--limit", "1000", "--json", f"{fx.PR_FIELDS},body,isDraft"
+
+def use_open(r, prs):
+    prs = [p for p in prs or [] if not p.get("isCrossRepository")]  # a fork's PR is not a factory PR
+    r["prs"] = prs + [p for p in r["prs"] if p["state"] != "OPEN"]
+    return prs
+
+def pr_of(r, n):  # issue n's open factory PR, whoever opened it
+    return next((p for p in r["prs"] if p["state"] == "OPEN" and fl.parse_issue(r["cfg"]["branch"], p["headRefName"]) == str(n)), None)
+
+def open_issue(r, n):  # issue n, or None if it is closed or gone (deleted); any other failure raises
+    try:
+        iss = fx.gh_json("issue", "view", n, "-R", r["repo"], "--json", "state,body")
+    except fx.Refused as e:
+        if "could not resolve to an issue" in str(e).lower():
+            return None
+        raise
+    return iss if iss["state"] != "CLOSED" else None
+
+def git_names(path, *args):  # NUL-separated: spaces and non-ASCII names come as they are
+    if (out := fl.git(path, *args)) is None:
+        return fx.refuse(f"`git {args[0]}` failed in {path}", "fix the cause, then rerun")
+    return {f for f in out.split("\0") if f}
+
+def files_of(r, n, body, tracked):
+    """The files issue n may touch: tracked files its spec `scope` matches (empty, missing or unreadable: all of them, until
+    R1), plus those its branch and PR changed. The spec is its worktree's, else the issue's block; without one (T0), only those changed."""
+    w, out = r["wts"].get(str(n)), set()
+    w = w if w and w["path"].is_dir() else None  # deleted by hand: git lists it until `git worktree prune`
+    sp = w and w["state"].get("spec_path") and Path(w["path"]) / w["state"]["spec_path"]
+    has = sp and sp.is_file() and sp.name != "intent.md"  # fx build's T0 notes: not a spec
+    text = sp.read_text("utf-8", "replace") if sp and has else fl.extract_block(body or "")
+    if text is not None:
+        try:
+            scope = fl.load_spec(text=text)[0].get("scope") or ["**"]
+            listed = isinstance(scope, list) and all(isinstance(g, str) for g in scope)
+            out = {f for f in tracked if not listed or fl.any_match(scope, f)}
+        except (ValueError, re.error):  # bad TOML, or a glob like [post-id]
+            out = set(tracked)
+    if w:  # --no-renames: a rename touches both names
+        out |= git_names(w["path"], "diff", "--name-only", "--no-renames", "-z", "origin/HEAD...HEAD")
+    if p := pr_of(r, n):  # the API's names: `gh pr diff --name-only` quotes the unusual ones
+        out |= set(fx.run(["gh", "api", f"repos/{r['repo']}/pulls/{p['number']}/files?per_page=100", "--paginate", "--jq",
+                           ".[] | .filename, (.previous_filename // empty)"]).splitlines())
+    return out
+
+def open_work(r):  # issue numbers with an open factory PR, an unmerged worktree or a queue entry
+    ended = {p["url"] for p in r["prs"] if p["state"] != "OPEN"}
+    over = lambda i, w: w["state"].get("pr") in ended and not redone(r, i, w)  # noqa: E731
+    out = {int(i) for i, w in r["wts"].items() if w["path"].is_dir() and not over(i, w)}
+    out |= {int(i) for p in r["prs"] if p["state"] == "OPEN" and (i := fl.parse_issue(r["cfg"]["branch"], p["headRefName"]))}
+    return out | {int(e["issue"]) for e in load_queue(r)}
+
+def overlap(r, n, body):
+    """Why issue n waits, or None: an earlier open factory issue shares a file with it, or its files can't be read."""
+    if not (earlier := sorted(m for m in open_work(r) if m < int(n))):
+        return None
+    tracked = git_names(fx.main_root(r["root"]), "ls-tree", "-r", "-z", "--name-only", "origin/HEAD")
+    mine, seen = files_of(r, n, body, tracked), r.setdefault("seen", {})  # each issue is read once per pass
+    for m in earlier if mine else []:
+        try:
+            if m not in seen:
+                seen[m] = files_of(r, m, iss["body"], tracked) if (iss := open_issue(r, m)) else set()
+            if both := mine & seen[m]:
+                return f"waits for #{m} (overlap: {min(both)})"
+        except (fx.Refused, OSError) as e:
+            return f"waits for #{m} (its files are unknown: {first_line(e)})"
+    return None
+
+def why_wait(r, n, body, k):
+    cap = r["cfg"]["authority"]["max_parallel_sessions"]
+    return f"{k} sessions running (max_parallel_sessions = {cap})" if k >= cap else overlap(r, n, body)
+
+def first_line(e):
+    return (str(e) or type(e).__name__).splitlines()[0]
+
+def gate(ctx, key, n, body, force):
+    """fx shape's gate -> True to start now; else n is queued and the reason printed. Not for --force, on Actions (nothing
+    there would start it later), or for a worktree that had a session (it resumes work already started)."""
+    if force or os.environ.get("FACTORY_NEXT"):
+        return True
+    r = entry(ctx, key)
+    if r["wts"].get(str(n), {"state": {}})["state"].get("sessions"):
+        return True
+    use_open(r, fx.gh_json(*open_list(r)))
+    if not (why := why_wait(r, n, body, len(running(r)))):
+        return True
+    q = load_queue(r)
+    if not (e := next((x for x in q if str(x["issue"]) == str(n)), None)):  # queued again: it keeps its place
+        q.append(e := {"issue": str(n), "phase": "shape", "queued_at": fl.now(), "force": False})
+    e["reason"] = why
+    if p := pr_of(r, n):  # so a pass doesn't take this PR for a start made since
+        e["pr"] = p["number"]
+    save_queue(r, q)
+    print(f"queued: {why}\nNext: fx advance (or fx watch) starts it when it can; fx shape --force starts it now")
+    return False
+
+def start_queued(r, acts):
+    """In queue order: drop what is closed, gone or started already, start what may start, and keep the rest with its
+    reason. One entry's failure never stops the others."""
+    q, k = load_queue(r), len(running(r))
+    for e in list(q):
+        n = str(e["issue"])
+        try:
+            w = r["wts"].get(n) or {"state": {}}  # a worktree without a session is a start that failed: it starts again
+            p = pr_of(r, n)
+            iss = None if w["state"].get("sessions") or p and p["number"] != e.get("pr") else open_issue(r, n)
+            if not iss:
+                q.remove(e)
+                print(f"fx advance: {fx.ref_of(r, n)}: dropped from the queue: closed, or started already")
+            elif why := why_wait(r, n, iss["body"], k):
+                e["reason"] = why
+            else:
+                print(f"fx advance: starting {fx.ref_of(r, n)}", flush=True)
+                unclear = fx.shape(r["ctx"], n, fx.ref_of(r, n), force=True)
+                q.remove(e)
+                k, acts["started"] = k + 1, acts["started"] + (not unclear)
+                if unclear:  # it may be running: no pass starts it again
+                    print(f"fx advance: {fx.ref_of(r, n)}: left the queue: its start is unclear", file=sys.stderr)
+                r["wts"] = wts_of(r["ctx"])  # so the next entry's overlap sees this one
+                r.get("seen", {}).pop(int(n), None)
+        except Exception as err:  # noqa: BLE001 (e.g. GitHub down, a failing setup, claude missing)
+            e["reason"] = f"start failed: {first_line(err)}"
+            print(f"fx advance: {fx.ref_of(r, n)}: {first_line(err)}", file=sys.stderr)
+        save_queue(r, q)
+    acts["queued"] += len(q)
+
+def merged_all(r, w, oid):  # whether the merged PR's head holds every commit here: GitHub says so (it never got the others)
+    if (head := fl.git(w["path"], "rev-parse", "HEAD")) == oid:
+        return True
+    try:
+        return fx.gh_json("api", f"repos/{r['repo']}/compare/{head}...{oid}")["status"] in ("ahead", "identical")
+    except fx.Refused:
+        return False
+
+def clean_merged(r):  # merged worktrees go; one with changes, or with commits GitHub never got, stays listed
+    """Leaves the process where it was, or in the main checkout (r["root"]) if that folder isn't a checkout any more."""
+    merged, here = {p["url"]: p.get("headRefOid") for p in r["prs"] if p["state"] == "MERGED"}, Path.cwd()
+    for i, w in list(r["wts"].items()):
+        pr = w["state"].get("pr")
+        try:
+            if pr not in merged or fl.git(w["path"], "status", "--porcelain") != "" or redone(r, i, w):
+                continue
+            if not merged_all(r, w, merged[pr]):
+                print(f"fx: kept {(ref := fx.ref_of(r, i))}: it has commits its merged PR doesn't (fx clean {ref} deletes them)", file=sys.stderr)
+                continue
+            fx.clean(fl.repo_ctx(w["path"]), i, pr)
+            del r["wts"][i]
+        except Exception as e:  # noqa: BLE001 (e.g. a file in use, a malformed answer)
+            print(f"fx: could not clean {fx.ref_of(r, i)}: {e}", file=sys.stderr)
+        finally:  # clean leaves the folder it removes, or Windows keeps it, emptied; fx watch at a workspace root stays there
+            os.chdir(here if here.is_dir() and fl.git(here, "rev-parse", "--show-toplevel") else r["root"])
+
+def advance(cwd="."):
+    """One pass over the repo, or every workspace repo: clean merged worktrees, start what may start. -> the counts, or
+    None if another fx holds the lock. One repo's failure is counted and never stops the others."""
+    acts = {"started": 0, "queued": 0, "failed": 0}
+    if os.environ.get("FACTORY_NEXT"):  # GitHub Actions: one issue at a time, in the checkout a build is using
+        return acts
+    with lock() as ok:
+        if not ok:
+            print("fx advance: another fx is starting or advancing work; skipped this pass")
+            return None
+        for key, c in members(cwd, every=True):
+            try:
+                r = entry({**c, "root": fx.main_root(c["root"])}, key)  # the pass may remove the worktree it runs in
+                clean_merged(r)
+                if load_queue(r):
+                    fx.run(["git", "fetch", "origin"], fx.main_root(r["root"]))
+                    use_open(r, fx.gh_json(*open_list(r)))
+                    start_queued(r, acts)
+            except Exception as e:  # noqa: BLE001 (the other repos go on)
+                acts["failed"] += 1
+                print(f"fx advance: {key or c['repo']}: {first_line(e)}", file=sys.stderr)
+    return acts
+
+def said(acts):
+    return ", ".join(f"{k} {v}" for k, v in acts.items()) if acts else "skipped"
+
+def cmd_advance(_):
+    acts = advance()
+    print(f"fx advance: {said(acts)}")
+    return 1 if acts and acts["failed"] else 0
+
+def cmd_watch(a):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smh]?)", a.every)
+    every = float(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600}[m[2]] if m else 0
+    if not 10 <= every <= 86400:  # 0 would spin
+        fx.refuse(f"bad --every {a.every!r}", "use 10s to 24h, e.g. 5m, 90s or 1h")
+    members()  # refuses outside a repo
+    try:
+        while True:
+            try:
+                line = said(acts := advance())
+                try:
+                    line += f", waiting {len(fx.waiting(fx.collect()))}" if acts else ""
+                except Exception as e:  # noqa: BLE001 (the pass itself is done)
+                    line += f", waiting unknown ({first_line(e)})"
+            except Exception as e:  # noqa: BLE001 (a failing pass never stops the loop)
+                line = f"pass failed: {first_line(e)}"
+            print(time.strftime("%H:%M ") + line, flush=True)
+            time.sleep(every)
+    except KeyboardInterrupt:
+        return 0
 
 def ask(what, *args):
     """A gh read that only informs the owner: one that fails is reported, and costs no more than its own line."""
@@ -28,11 +360,9 @@ def enrich(r):
     if not r["repo"]:
         return
     repo = ("-R", r["repo"])
-    opened = ask("merge queue", "pr", "list", *repo, "--state", "open", "--limit", "1000", "--json", f"{fx.PR_FIELDS},body,isDraft")
-    if opened is None:
+    if (opened := ask("merge queue", *open_list(r))) is None:
         return
-    opened = [p for p in opened if not p.get("isCrossRepository")]  # a fork's PR is not a factory PR
-    r["prs"] = opened + [p for p in r["prs"] if p["state"] != "OPEN"]
+    opened = use_open(r, opened)
     prs = []
     for p in opened:
         if not p.get("isDraft") and (i := fl.parse_issue(r["cfg"]["branch"], p["headRefName"])):

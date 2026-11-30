@@ -38,6 +38,7 @@ approver = ""                                 # the GitHub login whose spec-appr
 # auto_merge_ceiling = 0                      # the merger (factory-merger.yml) merges up to this tier; at most 1
 # agents = []                                 # PR authors the merger accepts; default: the owner, claude[bot],
                                               #   factory-agent[bot]
+# max_parallel_sessions = 2                   # fx sessions at once in this repo (1..8); the rest wait in fx's queue
 # update_branches = true                      # false: the merger only logs "would update #n" (the kill switch)
 
 # [mutation]                                  # absent by default; written by /factory:onboard; the score caps the merger's ceiling:

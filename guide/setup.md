@@ -48,7 +48,8 @@ claude plugin list      # factory@factory-core should be listed and enabled
 
 ## 2. Put fx on PATH
 Add `<core>/bin` to PATH. `bin/fx` is the Python script; `bin/fx.cmd` wraps it for Windows shells. Check with `fx`
-in any repo: it prints a status table (empty at first).
+in any repo: it prints a status table (empty at first). Optionally leave `fx watch` running in a terminal: every
+5 minutes it starts queued changes (see [Leave fx watch running](workflows.md#leave-fx-watch-running)).
 
 ## 3. Trust each repo once
 Run `claude` once in the repo's main checkout and accept the trust prompt. Its worktrees are then trusted too.
