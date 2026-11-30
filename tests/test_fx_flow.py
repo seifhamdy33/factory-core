@@ -482,6 +482,20 @@ class Cap(WorkTest):
                 self.go("shape", "7", listing=agents(("s3", state)))
                 self.began(7)
 
+    def test_ASessionThatHandedOverHoldsNoSlot(self):  # its row can read `working` and idle long after its turn (real rows)
+        row = lambda sid, state, status: {"id": sid, "sessionId": sid, "kind": "background", "state": state} | ({"status": status} if status else {})  # noqa: E731
+        for first, last, counts in ((("working", "idle"), ("done", "idle"), False), (("working", None), ("done", "idle"), False),
+                                    (("blocked", "idle"), ("done", "idle"), False), (("working", "busy"), ("done", "idle"), True),
+                                    (("blocked", "waiting"), ("done", "idle"), True), (("done", "busy"), ("done", "idle"), False),
+                                    (("working", "idle"), ("working", "idle"), True), (("working", "idle"), ("working", None), True)):
+            with self.subTest(first=first, last=last):
+                self.fresh()
+                self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+                self.add_wt(3, sessions=["s3a", "s3b"])
+                self.w.issue(7)
+                self.go("shape", "7", listing=json.dumps([row("s3a", *first), row("s3b", *last)]))
+                self.began(*([] if counts else [7]))
+
     def test_AnInteractiveRowHasNoState(self):  # only `status`, and the owner may have resumed a session by hand
         self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
         self.add_wt(3, sessions=["s3-full"])

@@ -130,10 +130,12 @@ def running(r):
     try:
         out = subprocess.run([shutil.which("claude") or "claude", "agents", "--json"], capture_output=True, text=True,
                              encoding="utf-8", errors="replace", timeout=60).stdout
-        live = {s for a in json.loads(out[out.index("["):]) if str(a.get("state") or a.get("status")).lower() not in DONE
+        live = {s: a.get("status") for a in json.loads(out[out.index("["):]) if str(a.get("state") or a.get("status")).lower() not in DONE
                 # --bg prints the short id, which only background rows have; an ended session stays listed
                 for s in (a.get("sessionId"), a.get("id") if a.get("kind") == "interactive" else a["id"])}
-        return {i for i, w in r["wts"].items() if live & set(w["state"].get("sessions") or [])}
+        # the latest counts by its state; one that handed over can stay `working`, so it counts only while it is at work
+        return {i for i, w in r["wts"].items() if (ids := w["state"].get("sessions") or []) and
+                (ids[-1] in live or any(live.get(s) in ("busy", "waiting") for s in ids))}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
         return {i for i, w in r["wts"].items() if w["state"].get("sessions") and unfinished(w)}
 
