@@ -8,13 +8,17 @@ on:
     # the merger waits for all checks, and only a listed workflow's completion wakes it again.
     workflows: [factory, __CI_WORKFLOW__]
     types: [completed]
+  pull_request_target:
+    # An owner's merge moves the merge queue too (spec: merge order). It runs this file from the default branch, and
+    # no step checks out or runs the PR's code.
+    types: [closed]
 permissions: {}
 concurrency:
-  group: factory-merger-${{ github.event.workflow_run.head_sha }}
+  group: factory-merger-${{ github.event.workflow_run.head_sha || 'queue' }}
   cancel-in-progress: false
 jobs:
   merge:
-    if: github.event.workflow_run.conclusion == 'success'
+    if: (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || (github.event_name == 'pull_request_target' && github.event.pull_request.merged)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {contents: read, pull-requests: read, issues: read, checks: read, statuses: read, actions: read}

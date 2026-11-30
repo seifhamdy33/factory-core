@@ -42,12 +42,14 @@ factory merger: #58 not merging: T2 > auto_merge_ceiling T1: computed T2: change
 |---|---|
 | `author … is not an agent identity` | A PR by someone not in `[authority] agents`: merge it yourself |
 | `the hold label is on` | Remove `hold`, or merge yourself |
+| `waits for #m (open dependency)` | Its issue says `Depends on #m`: close #m, or remove the line. A PR that was already green when you closed #m needs an event of its own (a push, a label change) to be looked at again |
+| ``the `factory:conflict` label is on`` | Merge the base into its branch in the worktree, resolve it, then `fx ship`; or remove the label if you pushed the fix yourself |
 | `T<n> > auto_merge_ceiling …` | Above the ceiling: review and merge yourself. "capped by the mutation score" means the score, not the setting, set the limit |
 | `… no coverage artifact …` / coverage below 80% | Make CI upload `coverage`/`lcov.info` on `pull_request`, or add tests; meanwhile merge yourself |
 | `integrity fails: I…` | Fix the flagged problem (see the gate comment) |
-| `behind <base>: update the branch` | Update the branch (merge the base in); the next green run merges it |
+| `behind <base>: update the branch` | The merger updates it when it reaches the front of the queue (unless `update_branches = false`); or merge the base in yourself. The next green run merges it |
 | `checks not green: …` | Fix or rerun the named checks. A check from a workflow missing from the merger's `workflows:` list won't wake it: add it there |
-| No run at all | The merger wakes only when a listed workflow completes **successfully**. Its `workflows:` must list the gates and every CI workflow by `name:`, and `MERGER_CLIENT_ID`/`MERGER_APP_KEY` must be set. A failed or cancelled CI run doesn't wake it: rerun CI |
+| No run at all | The merger wakes only when a listed workflow completes **successfully** or a PR merges. Its `workflows:` must list the gates and every CI workflow by `name:`, and `MERGER_CLIENT_ID`/`MERGER_APP_KEY` must be set. A failed or cancelled CI run doesn't wake it: rerun CI |
 
 ## Limits you should know
 - **Local sessions act as you.** There is no separate agent account (D25). Keeping sessions from merging, pushing to

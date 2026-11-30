@@ -28,14 +28,15 @@ def blocker_hash(p):
     return hashlib.sha256(m.group(1).strip().encode()).hexdigest()[:16] if m else None
 
 def strike(ctx, sig):
-    """Count consecutive identical failures in state.json `stop`. -> True at the 3rd (ask for a Blocker)."""
+    """Count consecutive identical failures in state.json `stop`, and all red stops in this launch (`total`, H4).
+    -> True at the 3rd identical one or at [verify] max_red_stops (ask for a Blocker). fx build resets `stop`."""
     st = dict(ctx["state"].get("stop") or {})
     st["count"] = st.get("count", 0) + 1 if st.get("sig") == sig else 1
-    st["sig"] = sig
-    if st["count"] >= 3:
+    st["sig"], st["total"] = sig, st.get("total", 0) + 1
+    if hit := st["count"] >= 3 or st["total"] >= ctx["cfg"]["verify"]["max_red_stops"]:
         st["blocker_requested"] = True
     fl.save_state(ctx, stop=st)
-    return st["count"] >= 3
+    return hit
 
 def run(data, box):
     ctx = fl.repo_ctx(data.get("cwd") or os.getcwd())
@@ -45,7 +46,7 @@ def run(data, box):
     sid, consumed = data.get("session_id"), (ctx["state"].get("stop") or {}).get("blocker_consumed")
     bh = blocker_hash(fl.notes_path(ctx))
     if bh and bh != consumed:
-        fl.save_state(ctx, stop={"blocker_consumed": bh})
+        fl.save_state(ctx, stop={"blocker_consumed": bh, "total": (ctx["state"].get("stop") or {}).get("total", 0)})
         fl.log(HOOK, ctx, session_id=sid, decision="allow", reason="blocker")
         return 0, ""
     lv = ctx["state"].get("last_verify") or {}
@@ -53,7 +54,7 @@ def run(data, box):
                   and lv.get("reason") not in (None, "lock-timeout") and lv.get("fingerprint") == fl.fingerprint(ctx["root"]))
     res = lv if reused else fl.run_verify(ctx, "fast")
     if res["ok"]:
-        fl.save_state(ctx, stop={"blocker_consumed": consumed})
+        fl.save_state(ctx, stop={"blocker_consumed": consumed, "total": (ctx["state"].get("stop") or {}).get("total", 0)})
         fl.log(HOOK, ctx, session_id=sid, decision="allow", reason="green", verify_ok=True, reused=reused,
                over_budget=res.get("over_budget"))
         return 0, ""
@@ -65,7 +66,7 @@ def run(data, box):
         msg = (f"factory: verify --fast is red ({res['reason']}). Failing: {names}\n"
                f"{fl.tail(res.get('tail') or '')}\n") + NEXT.get(res["reason"], NEXT_FIX).format(notes=notes)
     fl.log(HOOK, ctx, session_id=sid, decision="block", reason=res["reason"], verify_ok=False, failed=res["failed"],
-           count=ctx["state"]["stop"]["count"], reused=reused)
+           count=ctx["state"]["stop"]["count"], total=ctx["state"]["stop"]["total"], reused=reused)
     return 2, msg
 
 def build_near(cwd):

@@ -281,7 +281,8 @@ class WorkflowFiles(unittest.TestCase):
     def test_MergerTemplateIsSafe(self):  # templates/factory-merger.yml: holds the merge token (D24)
         text = (CORE / "plugins" / "factory" / "templates" / "factory-merger.yml").read_text("utf-8")
         on = text.split("\non:", 1)[1].split("\npermissions:", 1)[0]
-        self.assertEqual([ln.strip() for ln in on.splitlines() if ln.strip().endswith(":")], ["workflow_run:"])
+        self.assertEqual([ln.strip() for ln in on.splitlines() if ln.strip().endswith(":")],
+                         ["workflow_run:", "pull_request_target:"])  # D30: an owner's merge wakes the queue (closed only)
         self.assertIn("\npermissions: {}\n", text)
         self.assertIn("permissions: {contents: read, pull-requests: read, issues: read, checks: read, statuses: read, "
                       "actions: read}", text)  # GITHUB_TOKEN only reads; the App token merges

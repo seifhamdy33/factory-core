@@ -6,11 +6,13 @@ from pathlib import Path
 CORE = Path(__file__).resolve().parents[1]
 if sys.version_info < (3, 11):
     sys.exit(f"fx: needs Python 3.11 or newer (this is {sys.version.split()[0]}).\nNext: run fx with Python 3.11+")
-sys.path[:0] = [str(CORE / "plugins" / "factory" / "lib"), str(CORE / "ci")]
+sys.path[:0] = [str(CORE / "plugins" / "factory" / "lib"), str(CORE / "ci"), str(CORE / "bin")]
 import factory_lib as fl  # noqa: E402
-import gates, tier  # noqa: E402
+import fx_flow as flow, gates, tier  # noqa: E402
 
-LABEL, PR_FIELDS = gates.LABEL, "number,url,state,headRefName,labels"
+flow.fx.g = globals()
+
+LABEL, PR_FIELDS = gates.LABEL, "number,url,state,headRefName,labels,isCrossRepository"
 
 class Refused(Exception):
     pass
@@ -83,8 +85,8 @@ def spec_file(root, cfg, n):  # the spec under specs_dir whose frontmatter id ==
             continue
 
 def open_pr(w):
-    prs = gh_json("pr", "list", "-R", w["repo"], "--head", w["branch"], "--state", "open", "--json", "number,url")
-    return (prs or [None])[0]
+    prs = gh_json("pr", "list", "-R", w["repo"], "--head", w["branch"], "--state", "open", "--json", "number,url,labels,isCrossRepository")
+    return next((p for p in prs or [] if not p.get("isCrossRepository")), None)  # --head also matches a fork's branch
 
 def launch(w, prompt, phase):  # returns at once: a background session, the user's own model and settings (D23)
     if nxt := os.environ.get("FACTORY_NEXT"):  # GitHub Actions (templates/factory-agent.yml): its next step runs this
@@ -191,7 +193,8 @@ def cmd_build(a):
     else:
         spec_path = f"{rel}/intent.md"
         (wt / spec_path).write_text(f"# {iss['title']}\n\n{(iss['body'] or '').strip()}\n", "utf-8")
-    fl.save_state(w, phase="build", tier=t, spec_path=spec_path)
+    # H4: a new launch starts its stop count at 0; a spent Blocker stays spent (the notes still hold it)
+    fl.save_state(w, phase="build", tier=t, spec_path=spec_path, stop={"blocker_consumed": (w["state"].get("stop") or {}).get("blocker_consumed")})
     notes = p.relative_to(wt).as_posix() if (p := fl.notes_path(w)).is_relative_to(wt) else str(p)  # a user path may sit outside
     bg = os.environ.get("FACTORY_NEXT") and "in the foreground, subagents too (Bash timeout up to 600000): the run ends at its first wait"
     return launch(w, f"Implement the spec in {spec_path}, unattended: nobody is watching. Keep {notes} current. Run"
@@ -247,6 +250,9 @@ def cmd_ship(a):
         title = None if pr else gh_json("issue", "view", n, *repo, "--json", "title")["title"]
         url = pr["url"] if pr else run(["gh", "pr", "create", *repo, "--head", w["branch"], "--title", title, *bf,
                                         "--label", f"tier:T{t}"], w["root"]).splitlines()[-1]
+        stage = "label"  # D30: resolved, so it rejoins the queue. Read again: verify can take an hour
+        if pr and flow.CONFLICT in {lb["name"] for lb in (open_pr(w) or pr).get("labels") or []}:
+            run(["gh", "pr", "edit", url, *repo, "--remove-label", flow.CONFLICT], w["root"])
     except Refused:
         fl.save_state(w, ship=f"failed:{stage}")
         raise
@@ -302,7 +308,8 @@ def collect(cwd="."):  # [{key, cfg, repo, wts: {issue: {path, state}}, prs}] in
             wts = {i: {"path": p, "state": fl.load_json(p / ".factory" / "work" / i / "state.json", {})}
                    for i, p in worktrees(c).items()}
             prs = gh_json("pr", "list", "-R", c["repo"], "--state", "all", "--limit", "100", "--json", PR_FIELDS) if c["repo"] else []
-            out.append({"key": k, "cfg": c["cfg"], "repo": c["repo"], "wts": wts, "prs": prs or []})
+            prs = [p for p in prs or [] if not p.get("isCrossRepository")]  # a fork's PR is not a factory PR
+            out.append({"key": k, "cfg": c["cfg"], "repo": c["repo"], "wts": wts, "prs": prs})
     return out
 
 def ref_of(r, i):
@@ -326,15 +333,19 @@ def waiting(repos):  # the "Waiting on you" list; approver and order come from c
         who, by_url = r["cfg"]["authority"]["approver"] or "the approver", {p["url"]: p for p in r["prs"]}
         by_head = {w["state"].get("branch"): w["state"] for w in r["wts"].values()}
         for p in r["prs"]:
-            if p["state"] != "OPEN" or not fl.parse_issue(r["cfg"]["branch"], p["headRefName"]):
+            if p["state"] != "OPEN" or not (n := fl.parse_issue(r["cfg"]["branch"], p["headRefName"])):
                 continue
-            if (st := by_head.get(p["headRefName"]) or {}).get("tier") == 3 and LABEL not in {lb["name"] for lb in p["labels"]}:  # I7: a declared T3
+            st = by_head.get(p["headRefName"]) or {}
+            if unapproved := st.get("tier") == 3 and LABEL not in {lb["name"] for lb in p["labels"]}:  # I7: a declared T3
                 out.append(f"as {who}, add `{LABEL}`: {p['url']}")
-                continue
             par = st.get("parent")
             dep = r is not first and par and next((w["state"]["pr"] for w in first["wts"].values()
                                                    if w["state"].get("parent") == par and w["state"].get("pr") in first_open), None)
-            out.append(f"merge {first['key']} PR {dep} first: {p['url']}" if dep else f"review/merge: {p['url']}")
+            line = flow.pr_line(r, p, ref_of(r, n), {"factory/integrity"} if unapproved else set())
+            if line.startswith(("conflict: ", "CI red: ")):  # the owner's first, whatever the order
+                out.append(line)
+            elif not unapproved:
+                out.append(f"merge {first['key']} PR {dep} first: {p['url']}" if dep else line)
         for i, w in sorted(r["wts"].items()):
             st, prog = w["state"], fl.notes_path({"root": Path(w["path"]), "issue": i})
             if str(st.get("ship", "")).startswith("failed:"):
@@ -364,6 +375,8 @@ def cmd_status(a):
                     del r["wts"][i]
                 except Refused as e:
                     print(f"fx: could not clean {ref_of(r, i)}: {e}", file=sys.stderr)
+    for r in repos:
+        flow.enrich(r)
     print(table(repos) + "\n\nWaiting on you:" + ("".join(f"\n- {x}" for x in waiting(repos)) or " nothing"))
     if d := drift():
         print("\n" + d)

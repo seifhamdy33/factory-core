@@ -149,6 +149,12 @@ Kick off as many as you like; each gets its own branch, worktree and background 
 machine: at most `verify_slots` (2) run at once, and every `--full` takes an exclusive lock. If two repos' checks
 fight over one resource (a docker stack, a port), name it in `[verify] fast_locks`/`full_locks`.
 
+- After each merge (the merger's or yours), the merger updates the next PR in line with the base so its checks rerun:
+  one update per wake. It doesn't hold back a PR that is already up to date and green, whatever its place; `fx` shows
+  the `merge queue` position. A line of its own, exactly `Depends on #m`, in the issue holds a PR until #m is closed.
+- A PR that no longer merges cleanly gets `factory:conflict` and a Blocker, and `fx` shows `conflict: fx build <n>`.
+- A PR whose CI is red shows `CI red: fx build <n>` under Waiting on you.
+
 ---
 
 ## See where everything is
@@ -157,7 +163,7 @@ fx            # cleans merged worktrees, then shows status
 fx status     # status only
 ```
 The table shows each worktree's issue, tier, phase, last verify, PR and ship state. **Waiting on you** lists T3 PRs
-that need `spec-approved`, PRs to review or merge, failed ships, open Blockers, and merged PRs to clean. Run it from
+that need `spec-approved`, PRs to review or merge (with their merge queue position), red CI, conflicts, failed ships, open Blockers, and merged PRs to clean. Run it from
 any checkout of the repo (or the workspace repo for all of them).
 
 ## Watch or steer a session
