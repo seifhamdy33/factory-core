@@ -92,8 +92,8 @@ def open_pr(w):
 def launch(w, prompt, phase):  # returns at once: a background session, the user's own model and settings (D23)
     if nxt := os.environ.get("FACTORY_NEXT"):  # GitHub Actions (templates/factory-agent.yml): its next step runs this
         Path(nxt).write_text(prompt, "utf-8"); print(f"Next {phase} prompt written to {nxt}"); return 0
-    p = subprocess.run([shutil.which("claude") or "claude", "--bg", prompt], cwd=w["root"], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", env=os.environ | {"FACTORY_PHASE": phase})
+    p = subprocess.run([shutil.which("claude") or "claude", "--bg", prompt, "--settings", str(Path(__file__).resolve().with_name(f"{phase}.settings.json"))],
+                       cwd=w["root"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=os.environ | {"FACTORY_PHASE": phase})
     sid, said = re.search(r"backgrounded\W+([\w-]+)", p.stdout), (p.stderr or p.stdout).strip()[-600:]
     if p.returncode and not sid:
         refuse(f"claude --bg did not start: {said}", f"fix the cause above, then rerun fx {phase}")
