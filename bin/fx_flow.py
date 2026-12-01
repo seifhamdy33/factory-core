@@ -1,6 +1,6 @@
 """fx_flow (D30): the queue of work and `fx advance` (parallel sessions, overlap), then the merge queue as fx shows it
 (red checks (C2), conflicts, positions). A pass is safe to rerun: its state is in queue.json, state.json and on GitHub."""
-import argparse, contextlib, json, os, re, shutil, subprocess, sys, time
+import argparse, contextlib, hashlib, json, os, platform, re, shutil, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -132,21 +132,29 @@ def reship(w):  # a new launch isn't shipped yet; a failed ship stays listed unt
 def shipped(w, row):  # it waits for nobody: a session that shipped can stay `blocked` until it is stopped (owner, D30)
     return row == ("blocked", "idle") and w["state"].get("ship") == "ok" and covered(w["state"])
 
+NO_LIST = (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError)
+
+def live_rows():  # {session id: (state, status)} of the sessions that haven't ended; raises one of NO_LIST
+    out = subprocess.run([shutil.which("claude") or "claude", "agents", "--json"], capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", timeout=60).stdout
+    return {s: (a.get("state"), a.get("status")) for a in json.loads(out[out.index("["):]) if str(a.get("state") or a.get("status")).lower() not in DONE
+            # --bg prints the short id, which only background rows have; an ended session stays listed
+            for s in (a.get("sessionId"), a.get("id") if a.get("kind") == "interactive" else a["id"])}
+
+def at_work(w, live):
+    return any(s in live and live[s][1] in ("busy", "waiting") for s in w["state"].get("sessions") or [])
+
 def running(r):
     """The issues with a live session: the stored ids against `claude agents --json`. That is a preview command: if it fails
     or its rows changed, the issues with a session whose state says they are mid shape or build."""
     if not any(w["state"].get("sessions") for w in r["wts"].values()):
         return set()
     try:
-        out = subprocess.run([shutil.which("claude") or "claude", "agents", "--json"], capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=60).stdout
-        live = {s: (a.get("state"), a.get("status")) for a in json.loads(out[out.index("["):]) if str(a.get("state") or a.get("status")).lower() not in DONE
-                # --bg prints the short id, which only background rows have; an ended session stays listed
-                for s in (a.get("sessionId"), a.get("id") if a.get("kind") == "interactive" else a["id"])}
+        live = live_rows()
         # the latest counts by its state; one that handed over can stay `working`, so it counts only while it is at work
         return {i for i, w in r["wts"].items() if (ids := w["state"].get("sessions") or []) and
-                (ids[-1] in live and not shipped(w, live[ids[-1]]) or any(s in live and live[s][1] in ("busy", "waiting") for s in ids))}
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+                (ids[-1] in live and not shipped(w, live[ids[-1]]) or at_work(w, live))}
+    except NO_LIST:
         return {i for i, w in r["wts"].items() if w["state"].get("sessions") and unfinished(w)}
 
 def redone(r, i, w):  # its PR ended, and a session is at work on it again
@@ -163,14 +171,17 @@ def use_open(r, prs):
 def pr_of(r, n):  # issue n's open factory PR, whoever opened it
     return next((p for p in r["prs"] if p["state"] == "OPEN" and fl.parse_issue(r["cfg"]["branch"], p["headRefName"]) == str(n)), None)
 
-def open_issue(r, n):  # issue n, or None if it is closed or gone (deleted); any other failure raises
+def issue(r, n, fields):  # None if it is gone (deleted); any other failure raises
     try:
-        iss = fx.gh_json("issue", "view", n, "-R", r["repo"], "--json", "state,body")
+        return fx.gh_json("issue", "view", n, "-R", r["repo"], "--json", fields)
     except fx.Refused as e:
         if "could not resolve to an issue" in str(e).lower():
             return None
         raise
-    return iss if iss["state"] != "CLOSED" else None
+
+def open_issue(r, n):  # issue n, or None if it is closed or gone
+    iss = issue(r, n, "state,body")
+    return iss if iss and iss["state"] != "CLOSED" else None
 
 def git_names(path, *args):  # NUL-separated: spaces and non-ASCII names come as they are
     if (out := fl.git(path, *args)) is None:
@@ -202,7 +213,7 @@ def files_of(r, n, body, tracked):
 def open_work(r):  # issue numbers with an open factory PR, an unmerged worktree or a queue entry
     ended = {p["url"] for p in r["prs"] if p["state"] != "OPEN"}
     over = lambda i, w: w["state"].get("pr") in ended and not redone(r, i, w)  # noqa: E731
-    out = {int(i) for i, w in r["wts"].items() if w["path"].is_dir() and not over(i, w)}
+    out = {int(i) for i, w in r["wts"].items() if w["path"].is_dir() and w["state"].get("phase") != "sliced" and not over(i, w)}
     out |= {int(i) for p in r["prs"] if p["state"] == "OPEN" and (i := fl.parse_issue(r["cfg"]["branch"], p["headRefName"]))}
     return out | {int(e["issue"]) for e in load_queue(r)}
 
@@ -243,6 +254,7 @@ def gate(ctx, key, n, body, force):
     q = load_queue(r)
     if not (e := next((x for x in q if str(x["issue"]) == str(n)), None)):  # queued again: it keeps its place
         q.append(e := {"issue": str(n), "phase": "shape", "queued_at": fl.now(), "force": False})
+    e.pop("parent", None)  # the owner's own start of a slice: its parent's chain doesn't hold it
     e["reason"] = why
     if p := pr_of(r, n):  # so a pass doesn't take this PR for a start made since
         e["pr"] = p["number"]
@@ -259,10 +271,13 @@ def start_queued(r, acts):
         try:
             w = r["wts"].get(n) or {"state": {}}  # a worktree without a session is a start that failed: it starts again
             p = pr_of(r, n)
-            iss = None if w["state"].get("sessions") or p and p["number"] != e.get("pr") else open_issue(r, n)
+            gone = w["state"].get("sessions") or p and p["number"] != e.get("pr") or e.get("parent") and not open_issue(r, e["parent"])
+            iss = None if gone else open_issue(r, n)
             if not iss:
                 q.remove(e)
                 print(f"fx advance: {fx.ref_of(r, n)}: dropped from the queue: closed, or started already")
+            elif e.get("parent") and n not in r.get("go", ()):  # chain() didn't clear it in this pass
+                e["reason"] = f"waits: see #{e['parent']}"
             elif why := why_wait(r, n, iss["body"], k):
                 e["reason"] = why
             else:
@@ -288,9 +303,17 @@ def merged_all(r, w, oid):  # whether the merged PR's head holds every commit he
     except fx.Refused:
         return False
 
+@contextlib.contextmanager
+def stay(r):  # clean leaves the folder it removes, or Windows keeps it, emptied; fx watch at a workspace root stays there
+    here = Path.cwd()
+    try:
+        yield
+    finally:
+        os.chdir(here if here.is_dir() and fl.git(here, "rev-parse", "--show-toplevel") else r["root"])
+
 def clean_merged(r):  # merged worktrees go; one with changes, or with commits GitHub never got, stays listed
     """Leaves the process where it was, or in the main checkout (r["root"]) if that folder isn't a checkout any more."""
-    merged, here = {p["url"]: p.get("headRefOid") for p in r["prs"] if p["state"] == "MERGED"}, Path.cwd()
+    merged = {p["url"]: p.get("headRefOid") for p in r["prs"] if p["state"] == "MERGED"}
     for i, w in list(r["wts"].items()):
         pr = w["state"].get("pr")
         try:
@@ -299,12 +322,11 @@ def clean_merged(r):  # merged worktrees go; one with changes, or with commits G
             if not merged_all(r, w, merged[pr]):
                 print(f"fx: kept {(ref := fx.ref_of(r, i))}: it has commits its merged PR doesn't (fx clean {ref} deletes them)", file=sys.stderr)
                 continue
-            fx.clean(fl.repo_ctx(w["path"]), i, pr)
+            with stay(r):
+                fx.clean(fl.repo_ctx(w["path"]), i, pr)
             del r["wts"][i]
         except Exception as e:  # noqa: BLE001 (e.g. a file in use, a malformed answer)
             print(f"fx: could not clean {fx.ref_of(r, i)}: {e}", file=sys.stderr)
-        finally:  # clean leaves the folder it removes, or Windows keeps it, emptied; fx watch at a workspace root stays there
-            os.chdir(here if here.is_dir() and fl.git(here, "rev-parse", "--show-toplevel") else r["root"])
 
 def red_checks(rollup):
     return [c.get("name") or c.get("context") for c in rollup or [] if (c.get("conclusion") or c.get("state") or "").upper() in RED]
@@ -348,10 +370,13 @@ def repair_one(r, i, w, p):
         return None
     if git("status", "--porcelain", "-uno") != "":
         return None  # listed: commit or stash
+    tip = git("rev-parse", "--verify", f"origin/{st['branch']}")  # merged below as checked here, wherever the ref goes meanwhile
+    if git("rev-list", "--no-merges", f"HEAD..{tip}", "^origin/HEAD") != "":  # or git failed. A pass runs the repo's own scripts in there
+        fx.refuse(f"the PR branch has commits this worktree doesn't have ({path})", "look at them, then git merge them by hand")
     iss = fx.gh_json("issue", "view", i, "-R", r["repo"], "--json", "title,labels,body,author")
     owners = fx.intake(r["repo"], i, iss, r["cfg"], "build")  # as fx build: the issue may have changed (G6)
     fx.answers(fl.repo_ctx(path), i, owners)  # before the merge: a failed read leaves nothing behind
-    own = git("merge", "--no-edit", f"origin/{st['branch']}") is not None  # the App's update
+    own = git("merge", "--no-edit", tip) is not None  # the App's update
     ok = own and git("merge", "--no-edit", "origin/HEAD") is not None
     files = (git("-c", "core.quotepath=off", "diff", "--name-only", "--diff-filter=U") or "").splitlines()
     def undo():
@@ -413,6 +438,280 @@ def ship_merge(r, i, base, acts):  # a clean merge; a red verify gives the attem
         if str(st.get("ship")).startswith("failed:") and (st["ship"] not in NOT_RED or timeout):  # one attempt back
             fl.save_state(fl.repo_ctx(w["path"]), rebuilds=(st.get("rebuilds") or {}) | {base: st["rebuilds"][base] - 1})
 
+SLICE = re.compile(r"^\d+\. \[T([0-3])\] (.+?): (.+)$")
+FILING = 900  # seconds: a part filing is left to the machine at it
+YES = re.compile(r"\W*(ok|yes|go|approved?)\b", re.I)  # a reply that approves a slice list, by its first word (owner, D30)
+LISTED = re.compile(r"approve\s+the\s+slices|Fix `## Slices`", re.I)  # a Blocker that asks about the list: the skill's words, or fx's own
+MARK, PROGRESS = "<!-- factory-slices: ", ("<!-- factory:progress -->", "<!-- /factory:progress -->")
+
+def slice_list(text):  # the spec's `## Slices` (exactly that heading), comments aside -> ([[tier, title, done when]], bad lines)
+    text = (text or "").replace("\r\n", "\n")
+    parts = re.split(r"^## +(.+?) *$", re.sub(r"<!--.*?-->", "", fl.extract_block(text) or text, flags=re.S), flags=re.M)
+    rows = [ln.strip() for ln in dict(zip(parts[1::2], parts[2::2])).get("Slices", "").splitlines() if ln.strip()]
+    return [list(m.groups()) for ln in rows if (m := SLICE.match(ln))], [ln for ln in rows if not SLICE.match(ln)]
+
+def owners(r):  # asked once a pass
+    if "who" not in r:
+        me = os.environ.get("FACTORY_OWNER") or fx.run(["gh", "api", "user", "--jq", ".login"])
+        r["who"] = {x.lower() for x in (me, r["cfg"]["authority"]["approver"]) if x}
+    return r["who"]
+
+def here(r):  # this clone on this machine (WSL and Windows share a name); hashed: the marker is public
+    return hashlib.sha256(f"{platform.node()} {fx.main_root(r['root'])}".encode()).hexdigest()[:12]
+
+def add_label(r, name):  # without --force, which resets a label's color
+    try:
+        fx.run(["gh", "label", "create", name, "-R", r["repo"]])
+    except fx.Refused as e:
+        if "already exists" not in str(e):
+            raise
+
+def parent_state(r, p):
+    """-> (the marker comment's id, the marker, asked, answered). Only the owner's or approver's marker counts. asked: when
+    the last Blocker came, if it came after the marker or, before there is one, asks about the list; answered: their last
+    comment after it."""
+    who = owners(r)
+    out = fx.run(["gh", "api", "--paginate", f"repos/{r['repo']}/issues/{p}/comments", "--jq",
+                  '.[] | [.id, .user.login // "ghost", (.body // "" | gsub("\\r"; "")), .created_at] | tojson'])
+    cs = [json.loads(x) for x in out.split("\n") if x]  # not splitlines: U+2028
+    mine = [(i, c) for i, c in enumerate(cs) if c[1].lower() in who and c[2].startswith(MARK)]
+    at, cid, m = (mine[0][0], mine[0][1][0], json.loads(mine[0][1][2][len(MARK):].rsplit("-->", 1)[0])) if mine else (-1, None, None)
+    asks = [i for i, c in enumerate(cs) if i > at and c[2].lstrip().startswith("## Block") and
+            (c[1].lower() in who or c[1].endswith("[bot]"))]
+    if not asks or not m and not LISTED.search(cs[asks[-1]][2]):  # a yes to another question approves no list
+        return cid, m, "", ""
+    said = [c[2] for c in cs[asks[-1] + 1:] if c[1].lower() in who and not c[2].lstrip().startswith(("## Block", MARK))]
+    return cid, m, cs[asks[-1]][3], said[-1] if said else ""
+
+def save_marker(r, p, cid, m):  # the parent's state, in one comment edited in place: any machine can advance it
+    m |= {"by": here(r), "at": int(time.time())}
+    body = f"body={MARK}{json.dumps(m)} -->"
+    if cid:
+        fx.run(["gh", "api", f"repos/{r['repo']}/issues/comments/{cid}", "-X", "PATCH", "-f", body])
+        return cid
+    return json.loads(fx.run(["gh", "api", f"repos/{r['repo']}/issues/{p}/comments", "-f", body]))["id"]
+
+def tell(r, p, text):
+    fx.run(["gh", "issue", "comment", p, "-R", r["repo"], "--body", text])
+
+def blocker(r, p, why):  # once: a bad list is read again on every pass
+    msg = (f"## Blocker\n{why}. Fix `## Slices` (one line per slice: `1. [T1] <title>: <done when>`), then reply"
+           " (T2 or T3 slices: put `slices-approved` on again).")
+    if msg not in fx.run(["gh", "api", "--paginate", f"repos/{r['repo']}/issues/{p}/comments", "--jq", ".[].body"]):
+        tell(r, p, msg)
+    fx.refuse(f"#{p}: {why}", f"fix ## Slices, then fx slices {fx.ref_of(r, p)}")
+
+def spec_text(r, n, iss):  # a T2/T3 parent's spec file in its worktree, else the issue body (its factory:spec block)
+    w = r["wts"].get(str(n))
+    found = w and w["path"].is_dir() and fx.spec_file(w["path"], r["cfg"], n)
+    return (w["path"] / found).read_text("utf-8") if w and found else iss["body"]
+
+def new_marker(r, p, text):  # the approved list, saved before anything is filed: it wins over later edits
+    (good, bad), top = slice_list(text), r["cfg"]["authority"]["max_slices"]
+    if bad:
+        blocker(r, p, f"bad slice line: {bad[0]}")
+    if not good:  # never a parent without slices: the next pass would close it
+        fx.refuse(f"#{p} has no `## Slices` list", f"fx shape {fx.ref_of(r, p)}")
+    if len(good) > top:
+        blocker(r, p, f"{len(good)} slices > max_slices {top}")
+    m = {"list": good, "slices": [], "auto": 0, "told": [], "claim": None}
+    return save_marker(r, p, None, m), m
+
+def file_slices(r, p, iss, text):
+    """File the slices that aren't there yet as sub-issues, then drop the parent's worktree. Safe to rerun at any point."""
+    if iss["state"].upper() != "OPEN":
+        fx.refuse(f"#{p} is closed", "reopen it, or file the slices by hand")
+    if (w := r["wts"].get(str(p))) and w["state"].get("sessions"):  # it may be halfway through its list, or be the one that runs this
+        try:
+            busy = at_work(w, live_rows())
+        except NO_LIST:
+            busy = True
+        if busy:
+            fx.refuse(f"a session may be at work in #{p}'s worktree", "wait until it ends its turn, or stop it (claude stop)")
+    fx.intake(r["repo"], p, iss, r["cfg"], "slices")  # G6: the list may have changed since the owner's reply
+    cid, m, _, _ = parent_state(r, p)
+    if m is None:
+        if "factory:parent" in {x["name"] for x in iss["labels"]}:  # the approver's machine, a deleted marker, a workspace's
+            fx.refuse(f"#{p} is a factory:parent already, without a marker of yours", "fx shape its slices by hand")
+        cid, m = new_marker(r, p, text)
+    elif len(m["slices"]) < len(m["list"]) and m["by"] != here(r) and time.time() - m["at"] < FILING:
+        print(f"fx slices: #{p} is being filed on another machine")
+        return
+    repo, total = f"repos/{r['repo']}", len(m["list"])
+    add_label(r, "factory:parent")
+    fx.run(["gh", "api", f"{repo}/issues/{p}/labels", "-f", "labels[]=factory:parent"])  # REST: `gh issue edit` times out
+    for lb in sorted({f"tier:T{t}" for t, _, _ in m["list"]}):  # after it: a pass finds a part filing by the parent's label
+        add_label(r, lb)
+    old = [json.loads(x) for u in (owners(r) if len(m["slices"]) < total else ()) for x in fx.run([
+        "gh", "api", "--paginate", f"{repo}/issues?state=all&creator={u}&per_page=100", "--jq",
+        f'.[] | select((.body // "") | startswith("Parent: #{p}")) | [.number, .body] | tojson']).split("\n") if x]
+    for k, (t, title, done) in list(enumerate(m["list"], 1))[len(m["slices"]):]:
+        head = f"Parent: #{p}\nSlice {k} of {total}\n"  # one that was filed, but not recorded, is found by it
+        s = next((x[0] for x in old if x[1].replace("\r\n", "\n").startswith(head)), None)
+        new = s is None
+        if new:
+            body = head + (f"Depends on #{m['slices'][-1]}\n" if m["slices"] else "") + f"Done when: {done}\n"
+            url = fx.run(["gh", "issue", "create", "-R", r["repo"], "--title", f"{iss['title']}: {title}", "--label", f"tier:T{t}", "--body", body])
+            s = int(url.strip().rsplit("/", 1)[1])
+        try:
+            sid = fx.run(["gh", "api", f"{repo}/issues/{s}", "--jq", ".id"])
+            fx.run(["gh", "api", f"{repo}/issues/{p}/sub_issues", "-X", "POST", "-F", f"sub_issue_id={sid}"])
+        except fx.Refused as e:
+            if new or "HTTP 422" not in str(e):  # it is found by its head on the next run, and linked then (or already: 422)
+                raise
+        m["slices"].append(s)
+        cid = save_marker(r, p, cid, m)
+    print(f"fx slices: #{p} has slices {', '.join(f'#{s}' for s in m['slices'])}")
+    if text and slice_list(text)[0] != m["list"]:
+        print(f"fx slices: #{p}'s list was edited after filing: the filed one stands")
+    drop_parent(r, p)
+
+def drop_parent(r, p):  # its shape session and worktree are done; unpushed commits stay
+    if not (w := r["wts"].pop(str(p), None)) or not w["path"].is_dir():
+        return
+    fl.save_state(ctx := fl.repo_ctx(w["path"]), phase="sliced")  # holds no files, waits for nobody
+    try:
+        if fl.git(w["path"], "log", "-1", "--format=%h", "HEAD", "--not", "--remotes") == "":
+            with stay(r):
+                return fx.clean(ctx, str(p), None)
+        print(f"fx slices: kept #{p}'s worktree: it has unpushed commits (git worktree remove \"{w['path']}\" drops it)", file=sys.stderr)
+    except (fx.Refused, OSError) as e:  # OSError: a file in use
+        print(f"fx slices: could not clean #{p}'s worktree: {first_line(e)}", file=sys.stderr)
+    for s in w["state"].get("sessions") or []:
+        subprocess.run([shutil.which("claude") or "claude", "stop", s], capture_output=True)
+    fl.save_state(ctx, sessions=[])  # they hold no slot
+
+def approve(r, i):  # a shape worktree whose spec lists slices: file them once approved (D28, D30)
+    iss = fx.gh_json("issue", "view", i, "-R", r["repo"], "--json", "title,body,labels,author,state")
+    if iss["state"] != "OPEN" or not any(slice_list(text := spec_text(r, i, iss))):
+        return
+    _, m, asked, answered = parent_state(r, i)
+    by = fx.run(["gh", "api", "--paginate", f"repos/{r['repo']}/issues/{i}/events", "--jq", '.[] | select(.event == "labeled"'
+                 ' and .label.name == "slices-approved") | (.actor.login // "ghost") + " " + .created_at']).split()
+    labelled = asked and by and "slices-approved" in {x["name"] for x in iss["labels"]} and by[-2].lower() in owners(r) and by[-1] > asked
+    low = all(int(t) < 2 for t, _, _ in slice_list(text)[0])
+    if m or labelled or low and YES.match(re.sub("(?m)^>.*", "", answered)):  # an older label was for an older list
+        return file_slices(r, i, iss, text)
+    if asked and not low:
+        add_label(r, "slices-approved")
+    how = "reply `ok` to its Blocker" if low else "put `slices-approved` on it (it has T2 or T3 slices)"
+    print(f"fx advance: the slices of #{i} wait for " + (f"approval: {how}, as {' or '.join(sorted(owners(r)))}" if asked else
+          f"a Blocker that says `approve the slices` (its last one doesn't); fx slices {fx.ref_of(r, i)} files them"))
+
+def progress(r, p, body, lines):  # the parent body's checklist, kept up to date
+    old = re.sub(rf"\s*{PROGRESS[0]}.*?{PROGRESS[1]}", "", body, flags=re.S).rstrip()
+    if (new := f"{old}\n\n{PROGRESS[0]}\n{lines}\n{PROGRESS[1]}") != body.rstrip():
+        try:
+            fx.run(["gh", "api", f"repos/{r['repo']}/issues/{p}", "-X", "PATCH", "-f", f"body={new}"])
+        except (fx.Refused, OSError) as e:  # e.g. a body too long for a command line: the slices go on
+            print(f"fx advance: #{p}'s checklist is not updated: {first_line(e)}", file=sys.stderr)
+
+def why_stop(r, m, k, ss, merged, claimed):  # why the chain stops before slice k, or None; the cap counted a claimed one
+    rose = [f"slice {j} computed T{t}" for j, (n, s) in enumerate(zip(m["slices"], ss), 1) if (x := merged.get(str(n))) and
+            (t := fx.label_tier(x["labels"], 0)) > fx.label_tier(s["labels"], int(m["list"][j - 1][0]))]
+    if max(int(m["list"][k - 1][0]), fx.label_tier(ss[k - 1]["labels"], 0)) >= 3:  # the approved tier, or a higher label: never a lower one
+        return f"slice {k} is T3: run its interview"
+    if new := [x for x in rose if x not in m["told"]]:
+        return new[0]
+    return f"continue? {m['auto']} slices ran unattended" if not claimed and m["auto"] >= r["cfg"]["authority"]["max_auto_slices"] else None
+
+def chain(r, par):
+    """One open parent: resume a part filing, update its checklist, close it when its slices are done, else queue the next
+    slice, or stop with one Blocker."""
+    p, body, repo = par["number"], (par["body"] or "").replace("\r\n", "\n"), ("-R", r["repo"])
+    cid, m, asked, answered = parent_state(r, p)
+    if not m:  # e.g. a workspace's parent
+        return
+    if len(m["slices"]) < len(m["list"]):
+        return file_slices(r, p, par | {"author": par["user"]}, None)
+    merged = {fl.parse_issue(r["cfg"]["branch"], x["headRefName"]): x for x in r["prs"] if x["state"] == "MERGED"}
+    ss = [issue(r, n, "title,state,labels,body") or {"title": m["list"][j][1], "state": "CLOSED", "labels": [], "body": ""}
+          for j, n in enumerate(m["slices"])]
+    todo = [k for k, (n, s) in enumerate(zip(m["slices"], ss), 1) if s["state"] != "CLOSED" and str(n) not in merged]
+    lines = "\n".join(f"- [{' ' if k in todo else 'x'}] #{m['slices'][k - 1]} {s['title']}" for k, s in enumerate(ss, 1))
+    progress(r, p, body, lines)
+    if not todo:
+        if "done" not in m["told"]:  # a failed close never tells it twice
+            tell(r, p, f"## Slices done\n{lines}")
+            m["told"].append("done")
+            save_marker(r, p, cid, m)
+        if "closed" not in m["told"]:  # else the owner reopened it
+            fx.run(["gh", "issue", "close", p, *repo, "--reason", "completed"])
+            m["told"].append("closed")
+            save_marker(r, p, cid, m)
+        return
+    k, n = todo[0], str(m["slices"][todo[0] - 1])
+    q = load_queue(r)
+    e = next((e for e in q if str(e["issue"]) == n), None)
+    if "factory:parent" in {x["name"] for x in ss[k - 1]["labels"]}:  # it was sliced itself: its own slices run
+        print(f"fx advance: the slices of #{p} wait for #{n} (it is sliced)")
+        if e and e.get("parent"):  # queued by this chain before it was sliced: it would hold overlapping changes
+            save_queue(r, [x for x in q if x is not e])
+        return
+    there = n in r["wts"] and r["wts"][n]["path"].is_dir()  # without a session, and queued: a start that failed
+    if there and (r["wts"][n]["state"].get("sessions") or not e) or pr_of(r, n) or e and not e.get("parent"):
+        print(f"fx advance: the slices of #{p} wait for slice #{n}")
+        return
+    if asked and not answered:
+        print(f"fx advance: the slices of #{p} wait for your reply to its Blocker")
+        return
+    if answered and "cap" in m["told"]:  # the owner replied to `continue?`
+        m["auto"], m["told"] = 0, [x for x in m["told"] if x != "cap"]
+    claim = m["claim"] or [None, None]
+    if claim[0] == n and claim[1] != here(r):
+        print(f"fx advance: slice #{n} of #{p} was started on another machine (fx shape {fx.ref_of(r, n)} starts it here)")
+        return
+    if stop := why_stop(r, m, k, ss, merged, claim[0] == n):
+        print(f"fx advance: the slices of #{p} stopped: {stop}")
+        if (key := "cap" if stop.startswith("continue") else stop) not in m["told"]:
+            go_on = f"run fx shape {fx.ref_of(r, n)}, then reply to go on" if stop.endswith("interview") else "reply to go on"
+            tell(r, p, f"## Blocker\n{stop}. fx advance stopped the slices of #{p}; {go_on}.")
+            m["told"].append(key)
+            save_marker(r, p, cid, m)
+        return
+    if d := next((d for d in fl.deps(ss[k - 1]["body"]) if open_issue(r, d)), None):  # e.g. one the owner added
+        print(f"fx advance: slice #{n} of #{p} waits for #{d}")
+        return
+    if claim[0] != n:
+        m["claim"], m["auto"] = [n, here(r)], m["auto"] + 1
+        save_marker(r, p, cid, m)  # before it is queued: no other machine starts it
+    if not e:
+        q.append({"issue": n, "phase": "shape", "reason": f"slice {k} of {len(ss)} of #{p}", "queued_at": fl.now(), "force": False, "parent": p})
+        save_queue(r, q)
+    r.setdefault("go", set()).add(n)  # start_queued starts no other slice: one in the queue is checked again on every pass
+
+def slices(r, acts):  # file what was approved, then move each parent's chain on; one failure never stops the others
+    def safely(n, step, *a):
+        try:
+            step(r, *a)
+            return True
+        except Exception as e:  # noqa: BLE001 (e.g. a malformed marker, GitHub down)
+            acts["failed"] += not isinstance(e, fx.Refused) or "` failed: " in str(e)  # else it waits for the owner
+            print(f"fx advance: slices of {fx.ref_of(r, n)}: {first_line(e)}", file=sys.stderr)
+    shaping = [i for i, w in r["wts"].items() if w["state"].get("phase") == "shape" and w["path"].is_dir()]
+    try:
+        live = live_rows() if shaping else {}
+        ready = [i for i in shaping if not at_work(r["wts"][i], live)]  # a session at work may be halfway through its list
+    except NO_LIST as e:
+        ready = []
+        print(f"fx advance: `claude agents` failed, so no slices are filed: {first_line(e)}", file=sys.stderr)
+    failed = [i for i in ready if not safely(i, approve, i)]  # they wait a pass: GitHub's list of issues may lag behind
+    parents = []
+    safely("*", lambda r: parents.extend(fx.gh_json("api", f"repos/{r['repo']}/issues?labels=factory:parent&state=open&per_page=100") or []))
+    for par in parents:
+        if "pull_request" not in par and str(par["number"]) not in failed:
+            safely(par["number"], chain, par)
+
+def cmd_slices(a):
+    if os.environ.get("FACTORY_NEXT") or os.environ.get("FACTORY_PHASE"):  # D28: running it is the owner's approval
+        fx.refuse("fx slices is the owner's approval: not from a session or GitHub Actions", "stop with a Blocker that asks for it")
+    ctx, n, key = fx.resolve(a.ref)
+    main = fx.main_root(ctx["root"])  # the parent's worktree may be the folder it runs in
+    with lock(f"rerun fx slices {a.ref}"):  # a pass may be filing the same parent
+        r, iss = entry({**ctx, "root": main}, key), fx.gh_json("issue", "view", n, "-R", ctx["repo"], "--json", "title,body,labels,author,state")
+        file_slices(r, n, iss, spec_text(r, n, iss))
+    advance(main)  # queues and starts slice 1
+
 def advance(cwd="."):
     """One pass over the repo, or every workspace repo: clean merged worktrees, repair conflicts, start what may start. ->
     the counts, or None if another fx holds the lock. One repo's failure is counted and never stops the others."""
@@ -427,6 +726,8 @@ def advance(cwd="."):
             try:
                 r = entry({**c, "root": fx.main_root(c["root"])}, key)  # the pass may remove the worktree it runs in
                 clean_merged(r)
+                if r["repo"]:
+                    slices(r, acts)
                 if load_queue(r) or any(own_pr(r, w) for w in r["wts"].values()):
                     fx.run(["git", "fetch", "origin"], fx.main_root(r["root"]))
                     use_open(r, fx.gh_json(*open_list(r)))

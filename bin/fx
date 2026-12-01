@@ -163,6 +163,8 @@ def shape(ctx, n, ref, key=None, force=False):  # -> launch's exit code, or None
     owners = intake(repo, n, iss, cfg, "shape")
     if "workspace" in cfg and "factory:parent" in {lb["name"] for lb in iss["labels"]}:
         refuse(f"#{n} is a workspace parent: /factory:idea split it into slices", "fx shape <key>#<slice> for each slice")
+    if "factory:parent" in {lb["name"] for lb in iss["labels"]}:
+        refuse(f"#{n} is a factory:parent issue", f"shape its slices: fx slices {ref}")
     main = main_root(ctx["root"])
     if not os.environ.get("FACTORY_NEXT"):  # A4: in Actions the checkout fetched it all, and keeps no credential
         run(["git", "fetch", "origin"], main)
@@ -286,6 +288,7 @@ def ship(w, n):
         title = None if pr else gh_json("issue", "view", n, *repo, "--json", "title")["title"]
         url = pr["url"] if pr else run(["gh", "pr", "create", *repo, "--head", w["branch"], "--title", title, *bf,
                                         "--label", f"tier:T{t}"], w["root"]).splitlines()[-1]
+        fl.save_state(w, pr=url)  # a failed label must not lose the PR: no pass would find it
         stage = "label"  # D30: resolved, so it rejoins the queue. Read again: verify can take an hour
         if pr and flow.CONFLICT in {lb["name"] for lb in (open_pr(w) or pr).get("labels") or []}:
             run(["gh", "pr", "edit", url, *repo, "--remove-label", flow.CONFLICT], w["root"])
@@ -312,7 +315,8 @@ def cmd_clean(a):
     clean(w, n, pr["url"])
 
 def clean(w, n, url):  # archive the notes and packet, stop the sessions, remove the worktree and branch
-    ledger(w, url)  # replaces the row, so review fixes after ship are counted
+    if url:  # a sliced parent has no PR
+        ledger(w, url)  # replaces the row, so review fixes after ship are counted
     arch = fl.home() / "archive" / w["repo"] / n
     arch.mkdir(parents=True, exist_ok=True)
     for f in (fl.notes_path(w), w["work"] / "packet.md"):
@@ -374,7 +378,7 @@ def waiting(repos):  # the "Waiting on you" list; approver and order come from c
             st, prog = w["state"], fl.notes_path({"root": Path(w["path"]), "issue": i})
             if str(st.get("ship", "")).startswith("failed:"):
                 out.append(f"{ref_of(r, i)}: ship failed at {st['ship'][7:]}. Next: `fx build {ref_of(r, i)}`")
-            if prog.is_file() and fl.BLOCKER.search(prog.read_text("utf-8", "replace")):
+            if st.get("phase") != "sliced" and prog.is_file() and fl.BLOCKER.search(prog.read_text("utf-8", "replace")):
                 out.append(f"unblock: {prog}")
             if by_url.get(st.get("pr"), {}).get("state") == "MERGED":
                 out.append(f"`fx clean {ref_of(r, i)}`")
@@ -390,7 +394,10 @@ def drift():  # SP1: the installed plugin is a cache copy, so core edits need `c
 
 def cmd_status(a):
     if a.cmd is None:  # bare fx only: one pass (cleans merged worktrees, starts queued issues); it reports its own failures
-        flow.advance()
+        try:
+            flow.advance()
+        except OSError as e:  # e.g. no lock folder: the table is still shown
+            print(f"fx: fx advance failed: {flow.first_line(e)}", file=sys.stderr)
     repos = collect()
     for r in repos:
         flow.enrich(r)
@@ -401,7 +408,7 @@ def cmd_status(a):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="fx", description="factory CLI (Phase 1, local only)")
     sub = p.add_subparsers(dest="cmd")
-    for name, pos, flags in (("status", [], []), ("shape", ["ref"], ["--force"]), ("advance", [], []), ("build", ["ref"], []), ("clean", ["ref"], []),
+    for name, pos, flags in (("status", [], []), ("shape", ["ref"], ["--force"]), ("advance", [], []), ("slices", ["ref"], []), ("build", ["ref"], []), ("clean", ["ref"], []),
                              ("verify", [], ["--fast", "--full"]), ("ship", ["id?"], [])):
         sp = sub.add_parser(name)
         for x in pos:
