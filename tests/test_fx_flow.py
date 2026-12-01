@@ -2352,6 +2352,55 @@ class Repair(WorkTest):  # item 10: real git merges; GitHub, claude and ship are
         self.assertIn("the PR branch has commits this worktree doesn't have", self.err)
         self.assertNotIn("rebuilds", self.state)
 
+    def test_TheAppsUpdateThatClashesWithALocalCommitIsTheOwners(self):  # M4, the merge of the PR branch itself
+        self.scene("new.txt")
+        self.appmerge()
+        write(self.wt / "new.txt", "mine\n")
+        git(self.wt, "add", "new.txt")
+        git(self.wt, "commit", "-qm", "here")
+        head = fl.git(self.wt, "rev-parse", "HEAD")
+        self.step()
+        self.assertEqual((self.started, self.shipped, fl.git(self.wt, "rev-parse", "HEAD"), self.conflicted()), ([], [], head, ""))
+        self.assertIn("git could not merge the PR branch into", self.err)
+
+    def foreign(self):  # someone else's push: a commit on origin/f/3-thing that this worktree lacks -> its sha
+        t = self.tmp / "other"
+        git(self.main, "worktree", "add", "-q", "--detach", str(t), "origin/f/3-thing")
+        write(t / "evil.py", "x\n")
+        git(t, "add", "-A")
+        git(t, "commit", "-qm", "someone else's")
+        sha = fl.git(t, "rev-parse", "HEAD")
+        git(self.main, "worktree", "remove", "--force", str(t))
+        return sha
+
+    def test_AnUnreadableBranchIsNotMerged(self):
+        self.scene("other.py")
+        git(self.main, "update-ref", "refs/remotes/origin/f/3-thing", self.foreign())
+        real = fl.git
+        with mock.patch.object(fl, "git", lambda cwd, *a: None if a[:2] == ("rev-list", "--no-merges") else real(cwd, *a)):
+            self.step()
+        self.assertEqual((self.started, self.shipped, (self.wt / "evil.py").exists()), ([], [], False), self.err)
+
+    def test_ABranchThatMovesAfterTheCheckIsNotMerged(self):  # a fetch in another worktree moves the ref
+        self.scene("other.py")
+        sha, real = self.foreign(), fx.intake
+        def intake(*a):
+            git(self.main, "update-ref", "refs/remotes/origin/f/3-thing", sha)
+            return real(*a)
+        with mock.patch.object(fx, "intake", intake):
+            self.step()
+        self.assertFalse((self.wt / "evil.py").exists())
+
+    def test_SomeoneElsesCommitsWaitTheirTurn(self):  # a wait is no failure: the session may be merging them
+        self.scene("other.py")
+        git(self.main, "update-ref", "refs/remotes/origin/f/3-thing", self.foreign())
+        self.step(listing=agents(("s3", "working")))
+        self.assertEqual((self.code, self.err), (0, ""))
+        self.assertIn("repair of 3 waits: its session is running", self.out)
+        write(self.wt / "README.md", "unsaved\n")
+        self.step()
+        self.assertEqual((self.code, self.err), (0, ""))
+
     def test_SomeoneElsesCommitsAreNeverRun(self):  # security S2: a pass would merge them and run the repo's scripts on this machine
         for conflict in (True, False):
             with self.subTest(conflict):
@@ -3486,6 +3535,16 @@ class Slices(WorkTest):  # item 11
             self.began()
         self.assertEqual(self.queue(), [])
         self.assertIn("the slices of #7 wait for #100 (it is sliced)", self.out)
+
+    def test_ASlicedSliceLeavesTheQueue(self):  # it holds no other change back
+        self.scene()
+        self.step()
+        self.go_away()
+        self.w.issues["o/r", "100"]["labels"].append({"name": "factory:parent"})
+        flow.save_queue({"root": self.main}, [{"issue": "100", "phase": "shape", "reason": "x", "queued_at": "2026-02-01T00:00:00Z", "force": False, "parent": "7"}])
+        self.step()
+        self.began()
+        self.assertEqual(self.queue(), [])
 
     def test_RefsNameTheMember(self):  # F8: in a workspace the owner's command needs the key
         self.setup_main()

@@ -113,7 +113,8 @@ of tests, one line per slice (`1. [T1] word count: words() counts words`), each 
    To change the list, edit it (or `fx shape <n>` again) before you approve it.
 2. The next `fx advance` (bare `fx`, `fx watch`, or `fx slices <n>` at once, which needs neither the reply nor the label)
    files each slice as a sub-issue of the parent, each depending on the one before, labels the parent `factory:parent`,
-   and starts slice 1. A list shaped on Actions or another machine has no worktree here: run `fx slices <n>`.
+   and starts slice 1. A T1 list shaped on Actions or another machine has no
+   worktree here: run `fx slices <n>` (a T2/T3 list is in the spec file: run it on the machine that has the worktree).
 3. Each slice runs as a normal change: its own shape, build and PR. When one merges, the next starts by itself, and
    the parent's checklist ticks it off.
 4. The chain stops and asks you on the parent when the next slice is T3 (run `fx shape <slice>`, then reply),
@@ -163,7 +164,7 @@ Kick off as many as you like; each gets its own branch, worktree and background 
 `[authority] max_parallel_sessions` (2) run at once per repo: `fx shape` queues the rest
 (`queued: 2 sessions running`). It also queues a change that shares a file with an open one that has a lower issue
 number (`queued: waits for #12 (overlap: src/api.py)`), so the two don't conflict. `fx shape <n> --force` starts it now.
-A slice that a chain starts, or an issue without a spec yet, has no files to compare, so it never waits for overlap.
+A slice that a chain starts, or an issue with no spec and no changes yet, has nothing to compare, so it doesn't wait.
 
 - **A change's files** are the tracked ones its spec's `scope` matches (no scope: all of them), plus the ones its
   branch or PR changed. Without a spec, only the changed ones count. A change holds others until its PR merges or

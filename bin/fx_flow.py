@@ -363,8 +363,6 @@ def repair_one(r, i, w, p):
     if not (red := red_update(r, w, p)) and CONFLICT not in labels:
         return None
     git = lambda *a: fl.git(path, *a)  # noqa: E731
-    if git("rev-list", "--no-merges", f"HEAD..origin/{st.get('branch')}", "^origin/HEAD"):  # a pass runs the repo's own scripts in there
-        fx.refuse(f"the PR branch has commits this worktree doesn't have ({path})", "look at them, then git merge them by hand")
     head, spent = git("rev-parse", "HEAD"), st.get("rebuilds") or {}
     live = running(r)  # read again for each: the sessions this pass launched count too
     if i in live or len(live) >= cfg["max_parallel_sessions"]:
@@ -372,10 +370,13 @@ def repair_one(r, i, w, p):
         return None
     if git("status", "--porcelain", "-uno") != "":
         return None  # listed: commit or stash
+    tip = git("rev-parse", "--verify", f"origin/{st['branch']}")  # merged below as checked here, wherever the ref goes meanwhile
+    if git("rev-list", "--no-merges", f"HEAD..{tip}", "^origin/HEAD") != "":  # or git failed. A pass runs the repo's own scripts in there
+        fx.refuse(f"the PR branch has commits this worktree doesn't have ({path})", "look at them, then git merge them by hand")
     iss = fx.gh_json("issue", "view", i, "-R", r["repo"], "--json", "title,labels,body,author")
     owners = fx.intake(r["repo"], i, iss, r["cfg"], "build")  # as fx build: the issue may have changed (G6)
     fx.answers(fl.repo_ctx(path), i, owners)  # before the merge: a failed read leaves nothing behind
-    own = git("merge", "--no-edit", f"origin/{st['branch']}") is not None  # the App's update
+    own = git("merge", "--no-edit", tip) is not None  # the App's update
     ok = own and git("merge", "--no-edit", "origin/HEAD") is not None
     files = (git("-c", "core.quotepath=off", "diff", "--name-only", "--diff-filter=U") or "").splitlines()
     def undo():
@@ -644,6 +645,8 @@ def chain(r, par):
     e = next((e for e in q if str(e["issue"]) == n), None)
     if "factory:parent" in {x["name"] for x in ss[k - 1]["labels"]}:  # it was sliced itself: its own slices run
         print(f"fx advance: the slices of #{p} wait for #{n} (it is sliced)")
+        if e and e.get("parent"):  # queued by this chain before it was sliced: it would hold overlapping changes
+            save_queue(r, [x for x in q if x is not e])
         return
     there = n in r["wts"] and r["wts"][n]["path"].is_dir()  # without a session, and queued: a start that failed
     if there and (r["wts"][n]["state"].get("sessions") or not e) or pr_of(r, n) or e and not e.get("parent"):

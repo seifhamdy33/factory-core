@@ -396,7 +396,7 @@ def cmd_status(a):
     if a.cmd is None:  # bare fx only: one pass (cleans merged worktrees, starts queued issues); it reports its own failures
         try:
             flow.advance()
-        except Exception as e:  # noqa: BLE001 (e.g. no lock folder: the table is still shown)
+        except OSError as e:  # e.g. no lock folder: the table is still shown
             print(f"fx: fx advance failed: {flow.first_line(e)}", file=sys.stderr)
     repos = collect()
     for r in repos:

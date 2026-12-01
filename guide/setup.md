@@ -101,9 +101,8 @@ adds their workflow.
 4. Copy `plugins/factory/templates/factory.yml` to **exactly** `.github/workflows/factory.yml`. Replace
    `__FACTORY_CORE_REPO__` with `<owner>/factory-core` and `__FACTORY_CORE_SHA__` with a full commit SHA (approval
    pins are accepted only from runs of that exact path).
-5. Create the labels: `gh label create spec-approved`, and `hold`, `audit:ok`, `escaped`, `slices-approved`, `factory:conflict` if you use
-   the merger. The
-   kickoff creates missing `tier:` and `type:` labels itself.
+5. Create the labels: `gh label create spec-approved`, and `hold`, `audit:ok`, `escaped`, `slices-approved`, and
+   `factory:conflict` if you use the merger. The kickoff creates missing `tier:` and `type:` labels itself.
 6. Optional: `setup` (a dependency install `fx shape` runs once per worktree), `branch_types`, CODEOWNERS for gate
    files.
 
