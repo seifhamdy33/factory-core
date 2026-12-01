@@ -40,7 +40,8 @@ workspace.
 `fx` starts sessions with `claude --bg <prompt> --settings <bin/<phase>.settings.json>`: no model, effort or permission
 flags, so your settings apply. The file only sets `FACTORY_PHASE`, which `fx` keeps out of the environment: a background
 session gets the environment of whoever started Claude Code's background service, not of the `fx` that launched it. A
-session you resume without that file falls back to the phase in `state.json`.
+session you resume without that file gets the phase of its worktree's `state.json`: `build` once `fx build` ran there, and
+none without a worktree.
 
 ## Skills
 | Skill | Who runs it | What it does |
