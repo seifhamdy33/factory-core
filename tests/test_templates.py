@@ -38,6 +38,16 @@ class Templates(FactoryTest):
         self.assertEqual(rc, 2)
 
 
+    def test_MergerWakesOnMergesOnly(self):  # D30: a merged PR moves the queue; a closed-unmerged one or a red run doesn't
+        text = (T / "factory-merger.yml").read_text("utf-8")
+        self.assertRegex(text, r"\n  pull_request_target:\n(?:    #.*\n)*    types: \[closed\]\n")
+        self.assertIn("\n    if: (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')"
+                      " || (github.event_name == 'pull_request_target' && github.event.pull_request.merged)\n", text)
+        self.assertIn("group: factory-merger-${{ github.event.workflow_run.head_sha || 'queue' }}\n  cancel-in-progress: false\n", text)
+        self.assertIn("workflows: [factory, __CI_WORKFLOW__]\n    types: [completed]\n", text)
+        self.assertIn("permission-pull-requests: write", text)  # update-branch needs it
+
+
 class Skills(unittest.TestCase):
     def test_FrontmatterAndCoreLine(self):
         for name in ("idea", "shape"):

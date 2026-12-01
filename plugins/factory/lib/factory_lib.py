@@ -11,12 +11,13 @@ DEFAULTS = {
     "tests": ["tests/**", "test/**", "**/test_*.py", "**/*_test.py", "**/*.test.*", "**/*.spec.*"],
     "acceptance_glob": "tests/acceptance/test_{issue}_*", "specs_dir": "docs/specs", "spec_name": "{issue}-{slug}.md",
     "branch": "f/{issue}-{slug}", "worktree_root": "../{project}-worktrees", "worktree_name": "{issue}-{slug}",
-    "verify": {"fast_budget_s": 300, "cap_s": 600, "full_cap_s": 3600, "fast_locks": [], "full_locks": []},
+    "verify": {"fast_budget_s": 300, "cap_s": 600, "full_cap_s": 3600, "fast_locks": [], "full_locks": [], "max_red_stops": 8},
     "tiers": {"docs_globs": ["docs/**", "**/*.md"], "sensitive": [], "gate_extra": []},
     "integrity": {"threshold_globs": ["**/jest.config.*", "**/vitest.config.*", "**/.eslintrc*", "**/eslint.config.*",
                                       "**/tsconfig*.json", "**/.coveragerc", "**/.nycrc*"]},
-    "authority": {"approver": "", "auto_merge_ceiling": 0, "agents": []}, "coverage": {"artifact": "coverage",
-                                                                                  "path": "lcov.info", "changed_lines_min": 80},
+    "authority": {"approver": "", "auto_merge_ceiling": 0, "agents": [], "max_parallel_sessions": 2, "max_slices": 8,
+                  "max_auto_slices": 3, "max_rebuilds": 1, "update_branches": True}, "coverage": {"artifact": "coverage",
+                                                                                                   "path": "lcov.info", "changed_lines_min": 80},
     "packet": {"max_lines": 40, "extra": [], "headings": dict(zip(PACKET_KEYS, (
         "## Intent", "## Acceptance checks", "## What changed", "## Needs you", "## Not verified", "## Rollback")))},
 }
@@ -39,19 +40,36 @@ def merge(base, over) -> dict:  # dicts merge recursively; any other value in `o
     return out
 
 WIDEN = (("", "tests"), ("tiers", "sensitive"), ("tiers", "gate_extra"), ("integrity", "threshold_globs"))  # G5: unioned
-CLAMP = ((("packet", "max_lines"), min, 40), (("coverage", "changed_lines_min"), max, 80), (("authority", "auto_merge_ceiling"), min, 1))
+CLAMP = ((("packet", "max_lines"), min, 40), (("coverage", "changed_lines_min"), max, 80))
+RANGE = {("authority", "auto_merge_ceiling"): (-1, 1),  # a tier; whole numbers inside two bounds (D30)
+         ("verify", "max_red_stops"): (1, 50), ("authority", "max_parallel_sessions"): (1, 8),
+         ("authority", "max_slices"): (1, 20), ("authority", "max_auto_slices"): (1, 20), ("authority", "max_rebuilds"): (0, 3)}
 
 def load_cfg_text(text, project=""):  # project: the overlay's, else the repo name. G5: an overlay never weakens a check
     cfg = merge(DEFAULTS | {"project": project}, tomllib.loads(text))  # docs_globs only narrows: tier.py needs both
     for sec, key in WIDEN:  # "" = top level
         d, core = (cfg[sec], DEFAULTS[sec]) if sec else (cfg, DEFAULTS)
         d[key] = list(dict.fromkeys([*core[key], *(d[key] if isinstance(d[key], list) else [])]))
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)  # noqa: E731
     for (sec, key), keep, limit in CLAMP:  # a non-number, a bool, nan or inf falls back to the core default (audit A1)
-        ok = isinstance(v := cfg[sec][key], (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-        cfg[sec][key] = keep(v, limit) if ok else DEFAULTS[sec][key]
-    au = cfg["authority"]
-    au["auto_merge_ceiling"] = max(-1, math.floor(au["auto_merge_ceiling"]))  # a tier: -1 (none), 0 or 1
+        cfg[sec][key] = keep(v, limit) if num(v := cfg[sec][key]) else DEFAULTS[sec][key]
+    for (sec, key), (lo, hi) in RANGE.items():
+        cfg[sec][key] = min(hi, max(lo, math.floor(v))) if num(v := cfg[sec][key]) else DEFAULTS[sec][key]
+    cfg["authority"]["update_branches"] = cfg["authority"]["update_branches"] is not False  # anything else: the default
     return cfg
+
+def deps(body) -> list[int]:  # an issue's `Depends on #n` lines (fx writes one into each slice after the first)
+    return list(dict.fromkeys(int(n) for n in re.findall(r"^Depends on #(\d{1,9})\s*$", body or "", re.M)))
+
+def queue_order(prs, bodies):  # [{number, issue}], {issue: body} -> (queue, cycle): deps first (a queued PR's issue or number), then number
+    left, out = sorted(prs, key=lambda p: p["number"]), []
+    while left:
+        held = {p["issue"] for p in left} | {p["number"] for p in left}
+        ready = [p for p in left if not any(d in held and d not in (p["issue"], p["number"]) for d in deps(bodies.get(p["issue"])))]
+        if not ready:  # a cycle (and whatever waits on it): by number
+            return out + left, [p["number"] for p in left]
+        out.append(left.pop(left.index(ready[0])))
+    return out, []
 
 def user_cfg():
     p = home() / "config.toml"

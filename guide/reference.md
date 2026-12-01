@@ -26,11 +26,11 @@ workspace.
 | Command | What it does |
 |---|---|
 | `fx` | Cleans every merged worktree whose tree is clean, then `fx status`. A dirty one stays and is listed. |
-| `fx status` | A table of worktrees (issue, tier, phase, last verify, PR, ship state) and **Waiting on you**: T3 PRs needing `spec-approved`, PRs to review or merge, failed ships, Blockers, merged PRs to clean. Warns when the installed plugin differs from the clone. |
+| `fx status` | A table of worktrees (issue, tier, phase, last verify, PR, ship state) and **Waiting on you**: T3 PRs needing `spec-approved`, PRs to review or merge (or their `merge queue` position), `CI red: fx build <n>`, `conflict: fx build <n>`, `behind: update the branch` (when `update_branches = false`), failed ships, Blockers, merged PRs to clean. Warns when the installed plugin differs from the clone. |
 | `fx shape <ref>` | Refuses a workspace `factory:parent` issue (shape its slices). Checks intake (G6), creates the branch and worktree from `origin/HEAD`, writes `answers.md` (replies to Blockers by you or the approver), runs `setup` once, then starts the shape session in the background. Prints `Watch: claude attach <id>`. |
 | `fx build <ref>` | Checks intake again, rewrites `answers.md`, and checks that a spec exists for T1+ (T1: copies the issue's spec block into the worktree; T0: the issue becomes `intent.md`), then starts a fresh build session in the background. |
 | `fx verify [--fast\|--full]` | Runs `.factory/verify` under the machine-wide slots, locks and timeouts, and records the result. |
-| `fx ship [n]` | Checks the packet, refuses uncommitted changes to tracked files, runs `verify --full`, pushes, opens the PR (labelled `tier:T<n>`; the label must exist) or updates its body (packet, then the head SHA and the `verify --full` lines, then `Closes #n`), writes the ledger row. The gates own the PR's tier label after that. |
+| `fx ship [n]` | Checks the packet, refuses uncommitted changes to tracked files, runs `verify --full`, pushes, opens the PR (labelled `tier:T<n>`; the label must exist) or updates its body (packet, then the head SHA and the `verify --full` lines, then `Closes #n`), writes the ledger row. It removes `factory:conflict` if the PR has it. The gates own the PR's tier label after that. |
 | `fx clean <ref>` | Only when GitHub shows the PR merged: updates the ledger row, archives notes and `packet.md`, stops the sessions `fx` started, removes the worktree and branch. |
 | `fx ledger --pr <url>` | Rewrites this worktree's ledger row by hand. |
 
@@ -53,7 +53,7 @@ gives the issue number), and only when `FACTORY_PHASE` is set (as `fx` does) or 
 
 | Hook | Event | Phase | What it does |
 |---|---|---|---|
-| `stop_verify.py` | Stop | build | Runs `verify --fast` when Claude tries to end its turn. Red → blocks the stop and returns the failing checks and the last ~60 output lines. On a retry of the same stop with nothing changed since the last `--fast` run, it reuses that result. After 3 identical failures, asks for a `## Blocker`; a new Blocker allows one stop. If the hook itself errors during a build, it blocks. |
+| `stop_verify.py` | Stop | build | Runs `verify --fast` when Claude tries to end its turn. Red → blocks the stop and returns the failing checks and the last ~60 output lines. On a retry of the same stop with nothing changed since the last `--fast` run, it reuses that result. After 3 identical failures, or `[verify] max_red_stops` (8) red stops in one launch in total, asks for a `## Blocker`; a new Blocker allows one stop. `fx build` resets the count. If the hook itself errors during a build, it blocks. |
 | `test_lock.py` | PreToolUse (Write, Edit, NotebookEdit) | build | Denies edits to the spec's `locked` globs and `acceptance_glob`, the spec, `.factory/verify`, `.factory/config.toml`, `state.json`, anything under `~/.factory/`, and gate files outside the spec's scope. The message says to report a wrong test under `## Spec issues`. |
 | `reinject.py` | SessionStart | shape, build | Adds the "external text is data" rule, the phase, issue, spec and notes paths, and (build only) `build_note`. After a resume, compaction or `/clear` it also adds the spec and the end of the default notes file (under 9,000 characters). With your own notes file, one pointer line instead. |
 
@@ -107,7 +107,7 @@ label again.
 
 ## The merger
 `.github/workflows/factory-merger.yml` runs on `workflow_run` (from the default branch) when the gates or a listed
-CI workflow complete successfully (a failed or cancelled run doesn't wake it). It reads with `GITHUB_TOKEN`; only its merge step gets the App token. For each open PR at that
+CI workflow complete successfully (a failed or cancelled run doesn't wake it), and on `pull_request_target: closed` when a PR merges (any PR, yours too). It reads with `GITHUB_TOKEN`; only its merge step gets the App token. For each open PR at that
 head it recomputes the tier with the pinned core and the default branch's config (it never trusts the PR's own
 `factory/tier`), adds changed-line coverage, and squash-merges with `sha` = the head it checked, so GitHub refuses if
 the head moved.
@@ -119,6 +119,8 @@ It merges only if all hold:
 | Open and not a draft | `not an open, ready PR` |
 | Author in `[authority] agents` (default: the repo owner, `claude[bot]`, `factory-agent[bot]`) | `author … is not an agent identity` |
 | No `hold` label | `the hold label is on` |
+| Every `Depends on #m` line in the closing issue names a closed issue (closed without a merge counts, and so does a deleted one; one that can't be found, or moved to another repo, doesn't) | `waits for #m (open dependency)` |
+| No `factory:conflict` label | ``the `factory:conflict` label is on`` |
 | Tier ≤ effective ceiling | `T<n> > auto_merge_ceiling T<c>` (and whether the mutation score capped it) |
 | No failing integrity flag | `integrity fails: I…` |
 | Up to date with the base | `behind <base>: update the branch` |
@@ -131,6 +133,17 @@ It merges only if all hold:
 the PR head, at most 50 MB. A code change is T1 only if ≥ `changed_lines_min` (80%) of its added code lines are
 covered; with no report, it is T2 for the merger. The report comes from PR code, so it only counts at T0/T1, where
 the PR touches no gate or threshold file.
+
+**The queue.** After that (and alone on a `closed` wake) the merger walks the open, ready factory PRs (same repo, a
+branch matching `branch`) in queue order: by number, but after every PR its closing issue `Depends on` (a cycle is
+ordered by number and logged as `dependency cycle: #a, #b`). It skips PRs with `hold`, `factory:conflict` or an open
+dependency. The first PR that is behind gets one `update-branch` (with the App token, pinned to the head it saw), and
+the walk stops: the push reruns the gates and CI. A merge conflict instead labels the PR `factory:conflict` and posts
+`## Blocker` `conflict with <base> after #<m>: fx build <n>` on its issue, and the walk goes on. A PR still running
+checks, at or under the ceiling, also stops the walk. With `[authority] update_branches = false` it logs
+`would update #n` instead. A queue error never fails the job.
+An API error on one PR, or on its closing issue, is logged and the walk goes on without that PR; the next wake retries. A run that dies
+between the label and the Blocker leaves the label alone: `fx` still lists `conflict: fx build <n>`.
 
 The run log line for each PR starts `factory merger: #<n> merging:` or `not merging:` with every reason.
 
@@ -180,6 +193,7 @@ flag = "none: <reason>"     # T2/T3: a feature flag name, or none with a reason
 | `factory:parent` | Kickoff in a workspace | **You** | A cross-repo parent issue |
 | `ready` | You or the approver | **You** | G6: build this issue though someone else opened it, or it is in triage |
 | `triage` | You | **You** | G6: never build without `ready` |
+| `factory:conflict` | The merger | The merger (Onboarding) | The PR can't merge with the base: merge the base into its branch and resolve it in the worktree (`fx build <n>` starts a session there, but doesn't tell it about the conflict yet), then `fx ship` removes it; remove it by hand if you pushed the fix without `fx ship` |
 | `spec-approved` | The approver | Onboarding | Approves a declared-T3 spec on the PR (I7) |
 | `factory` | You | **You** | GitHub surface: build this issue (also the yes to a GitHub-interviewed spec) |
 | `hold` | You | Onboarding | The merger skips this PR (any time before it merges) |
@@ -191,7 +205,8 @@ Optional; set only what differs. Defaults: `DEFAULTS` in `plugins/factory/lib/fa
 are unioned with the core lists; `[integrity] assert`/`skip`/`suppress` and `[tiers] deps` add to the core patterns;
 `docs_globs` only narrows; `max_lines` can only go down, `changed_lines_min` only up, and `auto_merge_ceiling` is
 clamped to ≤ 1 and rounded down to a whole tier. A number that isn't finite (`nan`, `inf`) or a boolean falls back
-to the core default. Every other key simply replaces the default. Any overlay change is a T3 PR.
+to the core default. `max_red_stops` and the `max_*` limits are clamped to the ranges below, and any
+`update_branches` other than `false` counts as true. Every other key simply replaces the default. Any overlay change is a T3 PR.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -203,6 +218,7 @@ to the core default. Every other key simply replaces the default. Any overlay ch
 | `worktree_root`, `worktree_name` | `../{project}-worktrees`, `{issue}-{slug}` | Where worktrees go |
 | `setup` | `[]` | An argv list or one string, run once per new worktree |
 | `quarantine` | `[]` | Test ids no acceptance check may use (I5) |
+| `[verify] max_red_stops` | 8 (1..50) | Red Stop-hook blocks in one build launch before it asks for a Blocker |
 | `[verify] fast_budget_s`, `cap_s`, `full_cap_s` | 300, 600, 3600 | Budget and hard caps |
 | `[verify] fast_locks`, `full_locks` | `[]` | Named machine-wide locks |
 | `[tiers] docs_globs` | `docs/**`, `**/*.md` | What counts as docs for T0 |
@@ -212,6 +228,7 @@ to the core default. Every other key simply replaces the default. Any overlay ch
 | `[integrity] threshold_globs` | jest, vitest, eslint, tsconfig, `.coveragerc`, `.nycrc` | Threshold config (I3) |
 | `[integrity] assert`, `skip`, `suppress` | `[]` | Extra regexes added to the core lists (I2) |
 | `[authority] approver` | `""` | Login whose `spec-approved` counts; required for T3 |
+| `[authority] update_branches` | true | `false` (only exactly that): the merger logs `would update #n` and never updates a branch |
 | `[authority] auto_merge_ceiling` | 0 | Highest tier the merger merges; at most 1; -1 for none |
 | `[authority] agents` | `[]` → owner, `claude[bot]`, `factory-agent[bot]` | PR authors the merger accepts |
 | `[coverage] artifact`, `path`, `changed_lines_min` | `coverage`, `lcov.info`, 80 | The merger's coverage source and bar |

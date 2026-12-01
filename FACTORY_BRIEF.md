@@ -156,7 +156,7 @@ All hooks are no-ops unless `FACTORY_PHASE` is set (by `fx`) or a `.factory/work
 1. **stop_verify.py** (Stop event)
    - Runs `.factory/verify --fast` from the worktree root.
    - On failure: exit 2 with a trimmed summary (failing check names + last ~60 relevant lines) so the agent keeps working.
-   - Tracks failures in `.factory/work/<id>/.stopstate` (hash of the failure signature). On the 3rd consecutive identical failure, block once more with: "Stop iterating. Add a `## Blocker` section to progress.md: what fails, what you tried, your best hypothesis, what you need from the owner. Then end your turn." On the next Stop, allow it if the Blocker section exists.
+   - Tracks failures in `.factory/work/<id>/.stopstate` (hash of the failure signature). On the 3rd consecutive identical failure, or the 8th red stop in the launch (`[verify] max_red_stops`, D30), block once more with: "Stop iterating. Add a `## Blocker` section to progress.md: what fails, what you tried, your best hypothesis, what you need from the owner. Then end your turn." On the next Stop, allow it if the Blocker section exists.
    - Respect Claude Code's own consecutive-block cap. VERIFY its current value and env var (research: 8, `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`).
    - Size budget: ≤ 150 lines.
 2. **test_lock.py** (PreToolUse on file-editing tools; VERIFY tool names)
@@ -264,9 +264,10 @@ Required checks:
 6. **`factory/packet`** (`packet_lint.py`): PR body has the packet headings, ≤ 40 lines, "Not verified" non-empty (T1+).
 
 ### 3.11 Merger (`ci/merger.yml`, Phase 2)
-- Triggered by `workflow_run` (completion of gates) and `pull_request_review`. It runs from the **default branch**, so a PR can't modify it.
+- Triggered by `workflow_run` (completion of gates and listed CI) and `pull_request_target: closed` (any merge, D30). It runs from the **default branch**, so a PR can't modify it.
 - **It never trusts the PR's own `factory/tier` result.** It recomputes the tier with main's copy of `tier.py` and `integrity.py` against the PR diff fetched through the API. It must never execute PR code.
-- Merges (squash) only if: computed tier ≤ `auto_merge_ceiling` from **main's** config, all required checks green, branch up to date, PR author is the agent identity, no `hold` label.
+- Merges (squash) only if: computed tier ≤ `auto_merge_ceiling` from **main's** config, all required checks green, branch up to date, PR author is the agent identity, no `hold` label, no `factory:conflict` label, and every `Depends on #m` of its issue closed (D30).
+- **Merge queue (D30):** after each wake it walks the factory PRs in queue order (number, after dependencies) and updates the first behind one with `update-branch` (App token, `expected_head_sha`), so its gates and CI rerun; a merge conflict labels it `factory:conflict` with a Blocker. `[authority] update_branches = false` is the kill switch.
 - Merges with the merger GitHub App token, so workflows on the default branch (the staging deploy) run on the merge; a GITHUB_TOKEN merge would trigger none. Where the user adds a ruleset (3.12), the App is its bypass actor.
 
 ### 3.12 GitHub settings (optional hardening, per repo; ask before changing existing repos)
@@ -556,7 +557,7 @@ Tasks:
 Tasks:
 1. Agent identity per `docs/decisions.md`: agents act as the owner (D1, D25). The factory sets no permission rules (D23) and needs no second account, scoped token or ruleset (D25); the user's own setup keeps agents from merging.
 2. The gate logic is the composite action `ci/` (D15). Making its checks required is optional hardening (3.12, D25).
-3. Merger workflow (3.11) and merger App.
+3. Merger workflow (3.11) and merger App. D30 (after Phase 3) adds its merge queue (`update-branch`, `Depends on` order).
 4. Environments on the pilot: `staging`, and `production` with the owner as reviewer and the only prod secrets (3.12). Ruleset and CODEOWNERS are optional (D25). Ask first.
 5. Staging auto-deploy on merge, plus staging smoke.
 6. **G1, changed-line coverage, before any auto-merge.**

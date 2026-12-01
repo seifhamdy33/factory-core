@@ -137,7 +137,7 @@ There is no second machine account for local sessions: that was decided against 
 No unattended session asks a question. When it needs you, it writes a `## Blocker` section in its notes (what's wrong,
 what it tried, its best guess, what it needs), posts the same text as an issue comment, and stops. Causes:
 - the next step is irreversible or outward-facing;
-- the same failure repeated (your setup's limit, else 3 identical red verifies);
+- the same failure repeated (your setup's limit, else 3 identical red verifies, or 8 red stops in all);
 - the change turned out riskier than its tier (a raise to T2/T3 needs your interview);
 - there is no agreed spec.
 

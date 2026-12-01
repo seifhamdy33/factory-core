@@ -7,21 +7,22 @@ BUDGETS = {
     "plugins/factory/hooks/stop_verify.py": 150,
     "plugins/factory/hooks/test_lock.py": 80,
     "plugins/factory/hooks/reinject.py": 60,
-    "plugins/factory/lib/factory_lib.py": 265,  # owner 2026-11-27: raised from 200 (Windows Job Object tree kill); 2026-11-28: to 260 (G6, Phase 1c); D27: to 265 (audit A1)
+    "plugins/factory/lib/factory_lib.py": 280,  # owner 2026-11-27: raised from 200 (Windows Job Object tree kill); 2026-11-28: to 260 (G6, Phase 1c); D27: to 265 (audit A1); D30: to 280 (queue order, flow keys)
     "plugins/factory/skills/idea/SKILL.md": 50,  # D23: it now holds the interview
     "plugins/factory/skills/shape/SKILL.md": 60,
     "plugins/factory/skills/onboard/SKILL.md": 70,  # new in Phase 3 (D26), stated to the owner
-    "bin/fx": 392,  # owner 2026-11-27: raised from 220 to 340 (waiting list, pin check, ship), then to 345 (setup); 2026-11-28: to 375 (G6, Phase 1c); D27: to 385 (audit A4, B3, B4); D28: to 392 (audit C, Blocker answers)
+    "bin/fx": 420,  # owner 2026-11-27: raised from 220 to 340 (waiting list, pin check, ship), then to 345 (setup); 2026-11-28: to 375 (G6, Phase 1c); D27: to 385 (audit A4, B3, B4); D28: to 392 (audit C, Blocker answers); D30: to 410 (fx_flow wiring), then 420 (both owner)
     "bin/fx.cmd": 1,
+    "bin/fx_flow.py": 430,  # new (D30); owner: 260 -> 360 (slices) -> 430 (review round 3)
     "ci/gates.py": 215,  # D27: raised from 200 (audit A2, A3: tier history, acceptance lock)
     "ci/tier.py": 200,
     "ci/integrity.py": 200,
-    "ci/merger.py": 120,  # new in Phase 2 (D24), stated to the owner
+    "ci/merger.py": 196,  # new in Phase 2 (D24), stated to the owner; D30: to 170 (the merge queue), then 196 by the owner
     "metrics/ledger.py": 150,
     "metrics/report.py": 180,  # new in Phase 3 (D26), stated to the owner
 }
 CODE_DIRS = ("ci", "plugins/factory", "bin", "metrics", "user")
-LOCAL_MODULES = {"factory_lib", "gates", "tier", "integrity", "merger", "ledger"}
+LOCAL_MODULES = {"factory_lib", "gates", "tier", "integrity", "merger", "ledger", "fx_flow"}
 PILOT_NAMES = re.compile(r"livlyte|seif-livlyte|seifhamdy")
 
 
