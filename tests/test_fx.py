@@ -475,12 +475,17 @@ class Flows(FactoryTest):
     def test_LaunchStartsABackgroundSession(self):  # D23: no model flags; fx returns at once and records the session
         main, wt, ctx = self.worktree()
         ok = mock.Mock(returncode=0, stdout="backgrounded \u00b7 3ed22d67-a1b2\n  claude agents  list sessions\n", stderr="")
+        os.environ["FACTORY_PHASE"] = "build"  # a build session that runs fx (tearDown puts it back)
         with mock.patch.object(fx.subprocess, "run", return_value=ok) as r, contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(fx.launch(ctx, "/factory:shape 7", "shape"), 0)
-        self.assertEqual(r.call_args.args[0][1:], ["--bg", "/factory:shape 7"])
+        _, bg, prompt, flag, settings = r.call_args.args[0]
+        self.assertEqual((bg, flag, prompt), ("--bg", "--settings", "/factory:shape 7"))
+        self.assertEqual(Path(settings).parent, Path(fx.__file__).resolve().parent)  # not in the worktree
         self.assertEqual(Path(r.call_args.kwargs["cwd"]), wt)
         env = r.call_args.kwargs["env"]
-        self.assertEqual(env["FACTORY_PHASE"], "shape")
+        self.assertEqual(json.loads(Path(settings).read_text("utf-8"))["env"], {"FACTORY_PHASE": "shape"})
+        self.assertEqual((env.get("FACTORY_PHASE"), bool(env.get("PATH"))), (None, True))  # a service this call starts would
+        # hand the phase to every session without --settings; never assertNotIn: its message prints the whole environment
         self.assertNotIn("CLAUDE_CODE_USE_POWERSHELL_TOOL", set(env) - set(os.environ))
         self.assertIn("Watch: claude attach 3ed22d67-a1b2", out.getvalue())  # ids may hold hyphens
         self.assertEqual(fl.load_json(ctx["work"] / "state.json")["sessions"], ["3ed22d67-a1b2"])
@@ -490,6 +495,15 @@ class Flows(FactoryTest):
             fx.launch(ctx, "/factory:shape 7", "shape")
         self.assertIn("claude --bg did not start: Workspace not trusted.", str(e.exception))
         self.assertIn("Next: fix the cause above, then rerun fx shape", str(e.exception))
+
+    def test_TheSettingsFileSetsThePhase(self):  # the background service keeps the environment of whoever started it (#20)
+        main, wt, ctx = self.worktree()
+        ok = mock.Mock(returncode=0, stdout="backgrounded \u00b7 3ed22d67\n", stderr="")
+        for phase in ("shape", "build"):
+            with mock.patch.object(fx.subprocess, "run", return_value=ok) as r, contextlib.redirect_stdout(io.StringIO()):
+                fx.launch(ctx, f"/factory:{phase} 7", phase)
+            cmd = r.call_args.args[0]
+            self.assertEqual(json.loads(Path(cmd[cmd.index("--settings") + 1]).read_text("utf-8")), {"env": {"FACTORY_PHASE": phase}})
 
     def test_CleanNeedsMerged(self):
         main, wt, ctx = self.worktree(pr="https://github.com/o/r/pull/12", sessions=["aa11", "bb22"])
