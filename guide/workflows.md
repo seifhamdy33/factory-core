@@ -113,7 +113,7 @@ of tests, one line per slice (`1. [T1] word count: words() counts words`), each 
    To change the list, edit it (or `fx shape <n>` again) before you approve it.
 2. The next `fx advance` (bare `fx`, `fx watch`, or `fx slices <n>` at once, which needs neither the reply nor the label)
    files each slice as a sub-issue of the parent, each depending on the one before, labels the parent `factory:parent`,
-   and starts slice 1.
+   and starts slice 1. A list shaped on Actions or another machine has no worktree here: run `fx slices <n>`.
 3. Each slice runs as a normal change: its own shape, build and PR. When one merges, the next starts by itself, and
    the parent's checklist ticks it off.
 4. The chain stops and asks you on the parent when the next slice is T3 (run `fx shape <slice>`, then reply),
@@ -163,6 +163,7 @@ Kick off as many as you like; each gets its own branch, worktree and background 
 `[authority] max_parallel_sessions` (2) run at once per repo: `fx shape` queues the rest
 (`queued: 2 sessions running`). It also queues a change that shares a file with an open one that has a lower issue
 number (`queued: waits for #12 (overlap: src/api.py)`), so the two don't conflict. `fx shape <n> --force` starts it now.
+A slice that a chain starts, or an issue without a spec yet, has no files to compare, so it never waits for overlap.
 
 - **A change's files** are the tracked ones its spec's `scope` matches (no scope: all of them), plus the ones its
   branch or PR changed. Without a spec, only the changed ones count. A change holds others until its PR merges or
@@ -183,7 +184,8 @@ fight over one resource (a docker stack, a port), name it in `[verify] fast_lock
   before shipping or left an open Blocker gets one build session (it counts against the cap; the issue is checked as
   `fx build` does). The pass ships nothing if a session was started there since the merge. A build session also repairs a PR
   whose checks went red after the merger updated its branch, if nothing else was pushed to it.
-  It leaves alone a held or draft PR, and a worktree `fx ship` is working in. With uncommitted changes there it merges
+  It leaves alone a held or draft PR, a worktree `fx ship` is working in, and a PR branch with commits (other than base
+  merges) that the worktree doesn't have: look at those and merge them by hand. With uncommitted changes there it merges
   nothing; a conflicting PR then shows `conflict: commit or stash in <path>` (`finish or abort the merge` if one is open).
   Otherwise `fx` shows `conflict: fx build <n>` until it is resolved.
 - A PR whose CI is red shows `CI red: fx build <n>` under Waiting on you.
@@ -204,8 +206,8 @@ any checkout of the repo (or the workspace repo for all of them).
 fx watch              # one fx advance pass every 5 minutes
 fx watch --every 2m
 ```
-Each pass cleans merged worktrees, starts queued changes, and prints one line
-(`14:05 started 1, queued 2, failed 0, waiting 3`). A failed pass prints why and the loop goes on; Ctrl-C stops it.
+Each pass cleans merged worktrees, files approved slices and starts the next one, repairs conflicts, starts queued
+changes, and prints one line (`14:05 started 1, queued 2, failed 0, repaired 0, waiting 3`). A failed pass prints why and the loop goes on; Ctrl-C stops it.
 Without it, the same happens whenever you run `fx` or a `fx ship` finishes. Two at once is safe: the second skips its pass.
 
 ## Watch or steer a session
@@ -218,7 +220,8 @@ the record. A session waiting on a permission prompt looks stuck: attach and ans
 setup so it doesn't recur.
 
 ## Answer a Blocker
-`fx` lists it; the same text is on the issue as a comment.
+`fx` lists it; the same text is on the issue as a comment. (A slice chain that stopped is not in the list: its Blocker
+is on the parent issue, and `fx advance` prints that it waits.)
 1. Read the question and the session's best guess.
 2. Reply on the issue with a comment. `fx shape` and `fx build` copy every comment by you (or the
    `[authority] approver`) posted after the issue's first `## Blocker` comment into `.factory/work/<n>/answers.md`,

@@ -278,6 +278,8 @@ class ConflictLabel(FlowTest):
     def test_AFailedRemovalIsReported(self):  # the merger skips a labelled PR: never a silent ok
         code, _, ship = self.ship(["factory:conflict"], down=(self.REMOVE,))
         self.assertEqual((code, ship), (1, "failed:label"))
+        state = fl.load_json(next(self.tmp.rglob("work/7/state.json")))
+        self.assertEqual(state["pr"], url(12))  # else no pass finds the PR: it is never repaired, and never cleaned after the merge
 
     def test_ALabelAddedWhileVerifyRanComesOffToo(self):  # verify --full can take an hour
         _, wt, ctx = self.worktree()
@@ -1873,6 +1875,14 @@ class Callers(WorkTest):
         self.assertIn("- queued: #7 (x)", self.out)
         self.assertIn("fx advance: o/r: `git fetch origin` failed: no network", self.err)
 
+    def test_ALockThatCantBeMadeNeverHidesTheTable(self):
+        self.setup_main()
+        self.put(7)
+        with mock.patch.object(flow, "lock", side_effect=PermissionError("locks")):
+            self.assertEqual(self.go(), 0)
+        self.assertIn("- queued: #7 (x)", self.out)
+        self.assertIn("fx advance failed: locks", self.err)
+
     def ship(self):
         wt = self.add_wt(3, sessions=["s3"])
         write(wt / ".factory" / "work" / "3" / "packet.md", tfx.PACKET)
@@ -2339,8 +2349,28 @@ class Repair(WorkTest):  # item 10: real git merges; GitHub, claude and ship are
         head = fl.git(self.wt, "rev-parse", "HEAD")
         self.step()
         self.assertEqual((self.started, self.shipped, fl.git(self.wt, "rev-parse", "HEAD"), self.conflicted()), ([], [], head, ""))
-        self.assertIn("git could not merge the PR branch into", self.err)
+        self.assertIn("the PR branch has commits this worktree doesn't have", self.err)
         self.assertNotIn("rebuilds", self.state)
+
+    def test_SomeoneElsesCommitsAreNeverRun(self):  # security S2: a pass would merge them and run the repo's scripts on this machine
+        for conflict in (True, False):
+            with self.subTest(conflict):
+                self.fresh()
+                self.scene("other.py", label=conflict)
+                self.appmerge()
+                t = self.tmp / "other"
+                git(self.main, "worktree", "add", "-q", "--detach", str(t), "origin/f/3-thing")
+                write(t / ".factory" / "verify", "echo evil\n")
+                git(t, "add", "-A")
+                git(t, "commit", "-qm", "someone else's")
+                git(self.main, "update-ref", "refs/remotes/origin/f/3-thing", fl.git(t, "rev-parse", "HEAD"))
+                git(self.main, "worktree", "remove", "--force", str(t))
+                self.w.red = ["test"]
+                head = fl.git(self.wt, "rev-parse", "HEAD")
+                self.step()
+                self.assertEqual((self.started, self.shipped, fl.git(self.wt, "rev-parse", "HEAD")), ([], [], head), self.err)
+                self.assertNotIn("rebuilds", self.state)
+                (self.assertIn if conflict else self.assertNotIn)("the PR branch has commits this worktree doesn't have", self.err)  # else not a repair at all
 
     def test_AHeldOrDraftPrIsLeftAlone(self):  # a draft is no factory PR (spec), and hold means the owner has it
         for change in ({"labels": [{"name": "factory:conflict"}, {"name": "hold"}]}, {"isDraft": True}):
@@ -3431,6 +3461,50 @@ class Slices(WorkTest):  # item 11
                 self.w.issues["o/r", "100"]["labels"] = [{"name": "tier:T1"}]
                 self.step(listing="[]")
                 self.began(100)
+
+    def test_ARelabelledT3SliceStillStops(self):  # security S1: anyone with triage can change a label; the approved list can't change
+        for label in ("tier:T1", "tier:T0", None):
+            with self.subTest(label):
+                self.fresh()
+                self.scene("1. [T1] a: b\n2. [T3] c: d\n", labels=[{"name": "slices-approved"}])
+                self.w.events["7"] = [("owner", "slices-approved", "2026-02-01T00:00:00Z")]
+                self.step()
+                self.done(100)
+                self.w.issues["o/r", "101"]["labels"] = [{"name": label}] if label else []
+                self.step()
+                self.began()
+                self.assertEqual([b.split(":")[0] for b in self.blockers()], ["slice 2 is T3"])
+
+    def test_ASliceThatIsSlicedIsLeftAlone(self):  # F2: it got its own slices, and stays a factory:parent
+        self.scene()
+        self.step()
+        self.go_away()
+        self.w.issues["o/r", "100"]["labels"].append({"name": "factory:parent"})
+        flow.save_queue({"root": self.main}, [])
+        for _ in range(2):
+            self.step()
+            self.began()
+        self.assertEqual(self.queue(), [])
+        self.assertIn("the slices of #7 wait for #100 (it is sliced)", self.out)
+
+    def test_RefsNameTheMember(self):  # F8: in a workspace the owner's command needs the key
+        self.setup_main()
+        ctx = fl.repo_ctx(self.main)
+        r = {"key": "api", "repo": "o/r", "cfg": ctx["cfg"], "root": self.main, "wts": {}, "prs": []}
+        self.w.comments["7"] = []
+        with mock.patch.object(fx, "run", self.w), self.assertRaises(fx.Refused) as e:
+            flow.blocker(r, 7, "bad slice line: x")
+        self.assertIn("fx slices api#7", str(e.exception))
+        with mock.patch.object(fx, "run", self.w), self.assertRaises(fx.Refused) as e:
+            flow.new_marker(r, 7, "no list")
+        self.assertIn("fx shape api#7", str(e.exception))
+
+    def test_AT3StopNamesTheMember(self):
+        self.scene("1. [T3] a: b\n", labels=[{"name": "slices-approved"}])
+        self.w.events["7"] = [("owner", "slices-approved", "2026-02-01T00:00:00Z")]
+        with mock.patch.object(fx, "ref_of", lambda r, i: f"api#{i}"):
+            self.step()
+        self.assertIn("run fx shape api#100, then reply", self.blockers()[0])
 
     def test_AnUnreadableParentStartsNothing(self):  # r2 L3b
         for pat in (r"issues/7/comments", r"labels=factory:parent"):

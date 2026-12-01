@@ -288,6 +288,7 @@ def ship(w, n):
         title = None if pr else gh_json("issue", "view", n, *repo, "--json", "title")["title"]
         url = pr["url"] if pr else run(["gh", "pr", "create", *repo, "--head", w["branch"], "--title", title, *bf,
                                         "--label", f"tier:T{t}"], w["root"]).splitlines()[-1]
+        fl.save_state(w, pr=url)  # a failed label must not lose the PR: no pass would find it
         stage = "label"  # D30: resolved, so it rejoins the queue. Read again: verify can take an hour
         if pr and flow.CONFLICT in {lb["name"] for lb in (open_pr(w) or pr).get("labels") or []}:
             run(["gh", "pr", "edit", url, *repo, "--remove-label", flow.CONFLICT], w["root"])
@@ -393,7 +394,10 @@ def drift():  # SP1: the installed plugin is a cache copy, so core edits need `c
 
 def cmd_status(a):
     if a.cmd is None:  # bare fx only: one pass (cleans merged worktrees, starts queued issues); it reports its own failures
-        flow.advance()
+        try:
+            flow.advance()
+        except Exception as e:  # noqa: BLE001 (e.g. no lock folder: the table is still shown)
+            print(f"fx: fx advance failed: {flow.first_line(e)}", file=sys.stderr)
     repos = collect()
     for r in repos:
         flow.enrich(r)

@@ -363,6 +363,8 @@ def repair_one(r, i, w, p):
     if not (red := red_update(r, w, p)) and CONFLICT not in labels:
         return None
     git = lambda *a: fl.git(path, *a)  # noqa: E731
+    if git("rev-list", "--no-merges", f"HEAD..origin/{st.get('branch')}", "^origin/HEAD"):  # a pass runs the repo's own scripts in there
+        fx.refuse(f"the PR branch has commits this worktree doesn't have ({path})", "look at them, then git merge them by hand")
     head, spent = git("rev-parse", "HEAD"), st.get("rebuilds") or {}
     live = running(r)  # read again for each: the sessions this pass launched count too
     if i in live or len(live) >= cfg["max_parallel_sessions"]:
@@ -496,7 +498,7 @@ def blocker(r, p, why):  # once: a bad list is read again on every pass
            " (T2 or T3 slices: put `slices-approved` on again).")
     if msg not in fx.run(["gh", "api", "--paginate", f"repos/{r['repo']}/issues/{p}/comments", "--jq", ".[].body"]):
         tell(r, p, msg)
-    fx.refuse(f"#{p}: {why}", f"fix ## Slices, then fx slices {p}")
+    fx.refuse(f"#{p}: {why}", f"fix ## Slices, then fx slices {fx.ref_of(r, p)}")
 
 def spec_text(r, n, iss):  # a T2/T3 parent's spec file in its worktree, else the issue body (its factory:spec block)
     w = r["wts"].get(str(n))
@@ -508,7 +510,7 @@ def new_marker(r, p, text):  # the approved list, saved before anything is filed
     if bad:
         blocker(r, p, f"bad slice line: {bad[0]}")
     if not good:  # never a parent without slices: the next pass would close it
-        fx.refuse(f"#{p} has no `## Slices` list", f"fx shape {p}")
+        fx.refuse(f"#{p} has no `## Slices` list", f"fx shape {fx.ref_of(r, p)}")
     if len(good) > top:
         blocker(r, p, f"{len(good)} slices > max_slices {top}")
     m = {"list": good, "slices": [], "auto": 0, "told": [], "claim": None}
@@ -606,7 +608,7 @@ def progress(r, p, body, lines):  # the parent body's checklist, kept up to date
 def why_stop(r, m, k, ss, merged, claimed):  # why the chain stops before slice k, or None; the cap counted a claimed one
     rose = [f"slice {j} computed T{t}" for j, (n, s) in enumerate(zip(m["slices"], ss), 1) if (x := merged.get(str(n))) and
             (t := fx.label_tier(x["labels"], 0)) > fx.label_tier(s["labels"], int(m["list"][j - 1][0]))]
-    if fx.label_tier(ss[k - 1]["labels"], int(m["list"][k - 1][0])) >= 3:
+    if max(int(m["list"][k - 1][0]), fx.label_tier(ss[k - 1]["labels"], 0)) >= 3:  # the approved tier, or a higher label: never a lower one
         return f"slice {k} is T3: run its interview"
     if new := [x for x in rose if x not in m["told"]]:
         return new[0]
@@ -640,6 +642,9 @@ def chain(r, par):
     k, n = todo[0], str(m["slices"][todo[0] - 1])
     q = load_queue(r)
     e = next((e for e in q if str(e["issue"]) == n), None)
+    if "factory:parent" in {x["name"] for x in ss[k - 1]["labels"]}:  # it was sliced itself: its own slices run
+        print(f"fx advance: the slices of #{p} wait for #{n} (it is sliced)")
+        return
     there = n in r["wts"] and r["wts"][n]["path"].is_dir()  # without a session, and queued: a start that failed
     if there and (r["wts"][n]["state"].get("sessions") or not e) or pr_of(r, n) or e and not e.get("parent"):
         print(f"fx advance: the slices of #{p} wait for slice #{n}")
@@ -656,7 +661,7 @@ def chain(r, par):
     if stop := why_stop(r, m, k, ss, merged, claim[0] == n):
         print(f"fx advance: the slices of #{p} stopped: {stop}")
         if (key := "cap" if stop.startswith("continue") else stop) not in m["told"]:
-            go_on = f"run fx shape {n}, then reply to go on" if stop.endswith("interview") else "reply to go on"
+            go_on = f"run fx shape {fx.ref_of(r, n)}, then reply to go on" if stop.endswith("interview") else "reply to go on"
             tell(r, p, f"## Blocker\n{stop}. fx advance stopped the slices of #{p}; {go_on}.")
             m["told"].append(key)
             save_marker(r, p, cid, m)

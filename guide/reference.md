@@ -295,7 +295,7 @@ own `config.toml` when the base branch has none (only an onboarding PR); that af
 | `.factory/work/queue.json` (in the main checkout) | Issues waiting to start, with why | No (git-ignored) |
 | `.factory/work/<n>/` (in the worktree) | `state.json` (phase, tier, spec path, session ids, PR, ship state), `progress.md` (default notes), `answers.md` (comments by you or the `[authority] approver` after the issue's first Blocker comment; empty when there is none; rebuilt by each `fx shape`/`fx build`), `packet.md`, `pr_body.md`, T1 `spec.md` or T0 `intent.md` | No (git-ignored) |
 | `docs/specs/<n>-<slug>.md` | T2/T3 specs | Yes, on the branch |
-| `~/.factory/locks/` | Verify slots, named locks, and `advance.lock` (one start or pass at a time) | Machine-local |
+| `~/.factory/locks/` | Verify slots, named locks, `advance.lock` (one start or pass at a time) and `tree-<repo>-<n>.lock` (one ship or merge per worktree) | Machine-local |
 | `~/.factory/logs/hooks.jsonl` | Every hook and ship decision | Machine-local |
 | `~/.factory/metrics/ledger.csv`, `weekly.csv` | Per-PR cost; your weekly usage | Machine-local |
 | `~/.factory/archive/<repo>/<n>/` | Notes and packet of cleaned changes | Machine-local |
