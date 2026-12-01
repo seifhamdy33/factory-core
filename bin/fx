@@ -12,10 +12,11 @@ import fx_flow as flow, gates, tier  # noqa: E402
 
 flow.fx.g = globals()
 
-LABEL, PR_FIELDS = gates.LABEL, "number,url,state,headRefName,labels,isCrossRepository"
+LABEL, PR_FIELDS = gates.LABEL, "number,url,state,headRefName,headRefOid,labels,isCrossRepository"
 
 class Refused(Exception):
     pass
+
 
 def refuse(cause, nxt):
     raise Refused(f"{cause}\nNext: {nxt}")
@@ -93,10 +94,18 @@ def launch(w, prompt, phase):  # returns at once: a background session, the user
         Path(nxt).write_text(prompt, "utf-8"); print(f"Next {phase} prompt written to {nxt}"); return 0
     p = subprocess.run([shutil.which("claude") or "claude", "--bg", prompt], cwd=w["root"], capture_output=True, text=True,
                        encoding="utf-8", errors="replace", env=os.environ | {"FACTORY_PHASE": phase})
-    sid = re.search(r"backgrounded\W+([\w-]+)", p.stdout) or refuse(
-        f"claude --bg did not start: {(p.stderr or p.stdout).strip()[-600:]}", f"fix the cause above, then rerun fx {phase}")
-    if w["work"]:  # fx clean stops them: an idle session holds its folder on Windows
-        fl.save_state(w, sessions=[*w["state"].get("sessions", []), sid[1]])
+    sid, said = re.search(r"backgrounded\W+([\w-]+)", p.stdout), (p.stderr or p.stdout).strip()[-600:]
+    if p.returncode and not sid:
+        refuse(f"claude --bg did not start: {said}", f"fix the cause above, then rerun fx {phase}")
+    st = w["state"]  # from here on it may be running, so nothing below raises: a pass would start it again
+    try:
+        if w["work"]:  # fx clean stops the sessions: an idle one holds its folder on Windows
+            fl.save_state(w, launches=st.get("launches", 0) + 1, sessions=[*st.get("sessions", []), *([sid[1]] if sid else [])])
+    except OSError as e:
+        sid, said = None, f"{said}\n(its state is not saved: {e})"
+    if not sid:
+        print(f"fx {phase}: claude --bg gave no session id: {said}\nNext: see `claude agents`; if it isn't there, rerun fx {phase}", file=sys.stderr)
+        return 1
     print(f"Started the {phase} session in the background.\nWatch: claude attach {sid[1]}  (or claude logs {sid[1]})")
     return 0
 
@@ -138,7 +147,17 @@ def answers(w, n, owners):  # audit C: the owner's comments after the first `## 
                                                   if q and i > q[0] and i not in q and c[0].lower() in owners), "utf-8")
 
 def cmd_shape(a):
-    ctx, n, _ = resolve(a.ref)
+    ctx, n, key = resolve(a.ref)
+    before = flow.starts(ctx, n)
+    with flow.lock(f"rerun fx shape {a.ref}"):  # D30: one start at a time
+        flow.load_queue(ctx)  # refuses an unreadable one before anything starts
+        if flow.starts(ctx, n) != before:
+            refuse(f"another fx started #{n} meanwhile", "fx status")
+        if (rc := shape(ctx, n, a.ref, key, a.force)) is not None:
+            flow.unqueue(ctx, n)
+    return rc
+
+def shape(ctx, n, ref, key=None, force=False):  # -> launch's exit code, or None if it was queued
     cfg, repo = ctx["cfg"], ctx["repo"]
     iss = gh_json("issue", "view", n, "-R", repo, "--json", "title,labels,body,author")
     owners = intake(repo, n, iss, cfg, "shape")
@@ -150,12 +169,14 @@ def cmd_shape(a):
     if not fl.git(main, "rev-parse", "--verify", "--quiet", "origin/HEAD"):  # the default branch, not a hard-coded main
         fl.git(main, "remote", "set-head", "origin", "--auto")
         if not fl.git(main, "rev-parse", "--verify", "--quiet", "origin/HEAD"):
-            refuse(f"{repo} has no default branch yet (an empty repo)", f"push a first commit, then fx shape {a.ref}")
+            refuse(f"{repo} has no default branch yet (an empty repo)", f"push a first commit, then fx shape {ref}")
     if fl.git(main, "check-ignore", "-q", ".factory/work/x") is None:  # no gitignore covers the work dir
         ex = Path(fl.git(main, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "info" / "exclude"
         ex.parent.mkdir(exist_ok=True)
         with open(ex, "a", encoding="utf-8", newline="") as f:  # LF, as git writes it
             f.write("\n.factory/work/\n")
+    if not flow.gate(ctx, key, n, iss["body"], force):  # D30: the parallel cap, and overlap with an earlier issue
+        return None
     branch, wname = names(cfg, n, iss["title"], iss["labels"])
     wt = worktrees(ctx).get(n) or (main / cfg["worktree_root"].format(project=cfg["project"])).resolve() / wname
     if os.environ.get("FACTORY_NEXT"):  # the action runs in the checkout, not a worktree
@@ -167,7 +188,7 @@ def cmd_shape(a):
         run(["git", "worktree", "add", wt, branch] if has else ["git", "worktree", "add", "-b", branch, wt, "origin/HEAD"], main)
     m, w = re.search(r"^Parent: (\S+#\d+)\s*$", iss.get("body") or "", re.M), fl.repo_ctx(wt)
     fl.save_state(w, issue=n, repo=repo, branch=branch, worktree=str(wt), parent=m and m.group(1),
-                  phase="shape", tier=label_tier(iss["labels"]), fx=(CORE / "bin" / "fx").as_posix())  # shape's PATH fallback
+                  phase="shape", ship=flow.reship(w), tier=label_tier(iss["labels"]), fx=(CORE / "bin" / "fx").as_posix())  # shape's PATH fallback
     answers(w, n, owners)
     cmd = shlex.split(cfg["setup"]) if isinstance(cfg["setup"], str) else cfg["setup"]  # an argv list or one string
     if cmd and not w["state"].get("setup_done"):  # once per worktree, e.g. install dependencies
@@ -175,7 +196,7 @@ def cmd_shape(a):
         run([shutil.which(cmd[0]) or cmd[0], *cmd[1:]], wt,  # which: npm/pnpm are .cmd shims on Windows; A4: no token
             {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")})
         fl.save_state(w, setup_done=True)
-    return launch(w, f"/factory:shape {n}", "shape")
+    return launch(w, f"/factory:shape {n}", "shape") or 0
 
 def cmd_build(a):
     w, n, ref = worktree_ctx(a.ref)
@@ -194,7 +215,7 @@ def cmd_build(a):
         spec_path = f"{rel}/intent.md"
         (wt / spec_path).write_text(f"# {iss['title']}\n\n{(iss['body'] or '').strip()}\n", "utf-8")
     # H4: a new launch starts its stop count at 0; a spent Blocker stays spent (the notes still hold it)
-    fl.save_state(w, phase="build", tier=t, spec_path=spec_path, stop={"blocker_consumed": (w["state"].get("stop") or {}).get("blocker_consumed")})
+    fl.save_state(w, phase="build", ship=flow.reship(w), tier=t, spec_path=spec_path, stop={"blocker_consumed": (w["state"].get("stop") or {}).get("blocker_consumed")})
     notes = p.relative_to(wt).as_posix() if (p := fl.notes_path(w)).is_relative_to(wt) else str(p)  # a user path may sit outside
     bg = os.environ.get("FACTORY_NEXT") and "in the foreground, subagents too (Bash timeout up to 600000): the run ends at its first wait"
     return launch(w, f"Implement the spec in {spec_path}, unattended: nobody is watching. Keep {notes} current. Run"
@@ -261,6 +282,10 @@ def cmd_ship(a):
     print(url)
     print(f"Next: as {cfg['authority']['approver'] or 'the approver'}, review the spec on {url} and add label {LABEL}."
           if t >= 3 else "Next: wait for CI; fx lists the PR under Waiting on you.")
+    try:  # D30: a finished ship may free a slot for a queued issue
+        flow.advance(main_root(w["root"]))
+    except Exception as e:  # noqa: BLE001 (the ship itself succeeded)
+        print(f"fx ship: shipped, but fx advance failed: {flow.first_line(e)}", file=sys.stderr)
 
 def cmd_ledger(a):
     ctx = fl.repo_ctx(".")
@@ -296,21 +321,8 @@ def clean(w, n, url):  # archive the notes and packet, stop the sessions, remove
     run(["git", "branch", "-D", w["branch"]], main)  # only because GitHub says the PR is merged
     print(f"Cleaned #{n}: archived to {arch}; removed {w['root']} and branch {w['branch']}.")
 
-def collect(cwd="."):  # [{key, cfg, repo, wts: {issue: {path, state}}, prs}] in workspace order
-    ctx = fl.repo_ctx(cwd)
-    if not ctx or not ctx["cfg"]:
-        refuse("not in a github.com repo, or a workspace with .factory/config.toml", "cd into one")
-    ws = ctx["cfg"].get("workspace")
-    out = []
-    for k in (ws.get("order") or list(ws["repos"])) if ws else [None]:
-        c = fl.repo_ctx(ctx["root"] / ws["repos"][k]["path"]) if k else ctx
-        if c and c["cfg"]:
-            wts = {i: {"path": p, "state": fl.load_json(p / ".factory" / "work" / i / "state.json", {})}
-                   for i, p in worktrees(c).items()}
-            prs = gh_json("pr", "list", "-R", c["repo"], "--state", "all", "--limit", "100", "--json", PR_FIELDS) if c["repo"] else []
-            prs = [p for p in prs or [] if not p.get("isCrossRepository")]  # a fork's PR is not a factory PR
-            out.append({"key": k, "cfg": c["cfg"], "repo": c["repo"], "wts": wts, "prs": prs})
-    return out
+def collect(cwd="."):
+    return [flow.entry(c, k) for k, c in flow.members(cwd)]
 
 def ref_of(r, i):
     return f"{r['key']}#{i}" if r["key"] else str(i)
@@ -346,6 +358,7 @@ def waiting(repos):  # the "Waiting on you" list; approver and order come from c
                 out.append(line)
             elif not unapproved:
                 out.append(f"merge {first['key']} PR {dep} first: {p['url']}" if dep else line)
+        out += [f"queued: {r['key'] or ''}#{e['issue']} ({e['reason']})" for e in r.get("queued", [])]
         for i, w in sorted(r["wts"].items()):
             st, prog = w["state"], fl.notes_path({"root": Path(w["path"]), "issue": i})
             if str(st.get("ship", "")).startswith("failed:"):
@@ -365,16 +378,9 @@ def drift():  # SP1: the installed plugin is a cache copy, so core edits need `c
             return f"warning: the installed factory plugin ({inst}) differs from {src}.\nNext: claude plugin update factory@factory-core"
 
 def cmd_status(a):
+    if a.cmd is None:  # bare fx only: one pass (cleans merged worktrees, starts queued issues); it reports its own failures
+        flow.advance()
     repos = collect()
-    for r in repos if a.cmd is None else []:  # bare fx only: clean merged worktrees with a clean tree; dirty ones stay listed
-        merged = {p["url"] for p in r["prs"] if p["state"] == "MERGED"}
-        for i, w in list(r["wts"].items()):
-            if w["state"].get("pr") in merged and fl.git(w["path"], "status", "--porcelain") == "":
-                try:
-                    clean(fl.repo_ctx(w["path"]), i, w["state"]["pr"])
-                    del r["wts"][i]
-                except Refused as e:
-                    print(f"fx: could not clean {ref_of(r, i)}: {e}", file=sys.stderr)
     for r in repos:
         flow.enrich(r)
     print(table(repos) + "\n\nWaiting on you:" + ("".join(f"\n- {x}" for x in waiting(repos)) or " nothing"))
@@ -384,7 +390,7 @@ def cmd_status(a):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="fx", description="factory CLI (Phase 1, local only)")
     sub = p.add_subparsers(dest="cmd")
-    for name, pos, flags in (("status", [], []), ("shape", ["ref"], []), ("build", ["ref"], []), ("clean", ["ref"], []),
+    for name, pos, flags in (("status", [], []), ("shape", ["ref"], ["--force"]), ("advance", [], []), ("build", ["ref"], []), ("clean", ["ref"], []),
                              ("verify", [], ["--fast", "--full"]), ("ship", ["id?"], [])):
         sp = sub.add_parser(name)
         for x in pos:
@@ -392,9 +398,10 @@ def main(argv=None):
         for x in flags:
             sp.add_argument(x, action="store_true")
     sub.add_parser("ledger").add_argument("--pr", required=True)
+    sub.add_parser("watch").add_argument("--every", default="5m")
     a = p.parse_args(argv)
     try:
-        return globals()[f"cmd_{a.cmd or 'status'}"](a) or 0
+        return (globals().get(f"cmd_{a.cmd or 'status'}") or getattr(flow, f"cmd_{a.cmd}"))(a) or 0
     except Refused as e:
         print(f"fx {a.cmd or 'status'}: {e}", file=sys.stderr)
         return 1

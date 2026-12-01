@@ -17,6 +17,7 @@ defined in [Concepts](concepts.md).
 
 **While it runs**
 - [See where everything is](#see-where-everything-is)
+- [Leave fx watch running](#leave-fx-watch-running)
 - [Watch or steer a session](#watch-or-steer-a-session)
 - [Answer a Blocker](#answer-a-blocker)
 - [The tier went up](#the-tier-went-up)
@@ -145,8 +146,18 @@ starts a build by itself.
 The same rule holds on the GitHub surface: the `factory` label on someone else's issue needs `ready` too.
 
 ## Several changes at once
-Kick off as many as you like; each gets its own branch, worktree and background sessions. Verifies share the
-machine: at most `verify_slots` (2) run at once, and every `--full` takes an exclusive lock. If two repos' checks
+Kick off as many as you like; each gets its own branch, worktree and background sessions. At most
+`[authority] max_parallel_sessions` (2) run at once per repo: `fx shape` queues the rest
+(`queued: 2 sessions running`). It also queues a change that shares a file with an open one that has a lower issue
+number (`queued: waits for #12 (overlap: src/api.py)`), so the two don't conflict. `fx shape <n> --force` starts it now.
+
+- **A change's files** are the tracked ones its spec's `scope` matches (no scope: all of them), plus the ones its
+  branch or PR changed. Without a spec, only the changed ones count. A change holds others until its PR merges or
+  closes (unless a session is at work on it again), or its issue closes.
+- **Queued changes start in order** on the next `fx advance`: run it, or bare `fx`, or leave
+  [`fx watch`](#leave-fx-watch-running) running. (An `fx ship` runs one too, but its own session still counts.) Closing the issue takes it out of the queue.
+
+Verifies share the machine: at most `verify_slots` (2) run at once, and every `--full` takes an exclusive lock. If two repos' checks
 fight over one resource (a docker stack, a port), name it in `[verify] fast_locks`/`full_locks`.
 
 - After each merge (the merger's or yours), the merger updates the next PR in line with the base so its checks rerun:
@@ -159,12 +170,21 @@ fight over one resource (a docker stack, a port), name it in `[verify] fast_lock
 
 ## See where everything is
 ```sh
-fx            # cleans merged worktrees, then shows status
+fx            # one fx advance pass (cleans merged worktrees, starts queued changes), then status
 fx status     # status only
 ```
 The table shows each worktree's issue, tier, phase, last verify, PR and ship state. **Waiting on you** lists T3 PRs
-that need `spec-approved`, PRs to review or merge (with their merge queue position), red CI, conflicts, failed ships, open Blockers, and merged PRs to clean. Run it from
+that need `spec-approved`, PRs to review or merge (with their merge queue position), red CI, conflicts, queued changes, failed ships, open Blockers, and merged PRs to clean. Run it from
 any checkout of the repo (or the workspace repo for all of them).
+
+## Leave fx watch running
+```sh
+fx watch              # one fx advance pass every 5 minutes
+fx watch --every 2m
+```
+Each pass cleans merged worktrees, starts queued changes, and prints one line
+(`14:05 started 1, queued 2, failed 0, waiting 3`). A failed pass prints why and the loop goes on; Ctrl-C stops it.
+Without it, the same happens whenever you run `fx` or a `fx ship` finishes. Two at once is safe: the second skips its pass.
 
 ## Watch or steer a session
 - `claude attach <id>`: the id is in the `Watch:` line and in `.factory/work/<n>/state.json`.
@@ -281,7 +301,7 @@ The gates run on every PR in an onboarded repo.
   it yourself knowing the gates flagged it. The merger never merges a PR with a failing integrity check.
 
 ## After the merge
-Run `fx` (bare). It cleans every merged worktree whose tree is clean: updates the ledger row with the final tokens,
+Run `fx` (bare). It cleans every merged worktree that has no uncommitted changes and no commits GitHub never got: updates the ledger row with the final tokens,
 archives the notes and packet to `~/.factory/archive/<repo>/<n>/`, stops the sessions, removes the worktree and the
 branch. A dirty worktree stays and is listed; look at what is in it before removing it.
 

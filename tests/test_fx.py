@@ -529,7 +529,8 @@ class Flows(FactoryTest):
         git(main, "worktree", "add", "-q", "-b", "f/8-add-thing", str(wt8))
         fl.save_state(fl.repo_ctx(wt8), issue="8", branch="f/8-add-thing", phase="build", tier=1, pr=u8)
         write(wt8 / "wip.py", "x = 1\n")  # uncommitted work
-        fake = FakeRun({"gh pr list": [pr(7, "f/7-add-thing", "MERGED", repo="r"), pr(8, "f/8-add-thing", "MERGED", repo="r")]})
+        head = {"headRefOid": fl.git(main, "rev-parse", "f/7-add-thing")}  # merged with everything the worktree has
+        fake = FakeRun({"gh pr list": [pr(7, "f/7-add-thing", "MERGED", repo="r") | head, pr(8, "f/8-add-thing", "MERGED", repo="r") | head]})
         code, out, err, _ = self.fx_in(main, fake, "status")
         self.assertEqual(code, 0, err)
         self.assertTrue(wt7.exists())  # `fx status` never cleans

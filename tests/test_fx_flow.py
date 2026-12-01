@@ -1,5 +1,7 @@
-"""bin/fx_flow.py (D30): the merge queue as bare fx shows it, and the conflict label's end in fx ship."""
-import argparse, contextlib, io, json
+"""bin/fx_flow.py (D30): the queue of work behind fx shape and fx advance, the merge queue as bare fx shows it, and the
+conflict label's end in fx ship."""
+import argparse, contextlib, io, json, os, re, shutil, subprocess
+from pathlib import Path
 from unittest import mock
 
 from tests.helpers import FactoryTest, fl, git, write
@@ -302,3 +304,1582 @@ class ConflictLabel(FlowTest):
         self.assertEqual(code, 0, err)
         self.assertTrue(fake.has("gh", "pr", "create"))
         self.assertFalse(fake.has("gh", "pr", "edit"))
+
+
+GONE = "GraphQL: Could not resolve to an issue or pull request with the number of 8. (repository.issue)"
+
+
+def block(n, scope, header=""):  # a T1 issue body; scope None: no scope line
+    sc = "" if scope is None else f"scope = {json.dumps(scope, ensure_ascii=False)}\n"
+    return f"<!-- factory:spec -->\n+++\nid = {n}\ntier = 1\n{sc}{header}+++\n## Goal\nx\n<!-- /factory:spec -->\n"
+
+
+def agents(*rows, ids=("id", "sessionId")):  # `claude agents --json`: background rows have both ids and a state
+    full = lambda sid: {"id": sid, "sessionId": f"{sid}-53b1-4204-9d61-0c1e8b1f7a11"}  # noqa: E731
+    return "warning: a line before the JSON\n" + json.dumps([{k: v for k, v in full(sid).items() if k in ids} |
+                                                             {"kind": "background", "status": "idle", "state": st} for sid, st in rows])
+
+
+class Work:
+    """One or more repos' GitHub issues and PRs behind fx.run; git is real (fetch and push faked). `down`: patterns of
+    commands that fail with that text."""
+
+    def __init__(self):
+        self.issues, self.prs, self.files, self.down, self.calls, self.compare = {}, {}, {}, {}, [], {}
+
+    def issue(self, n, repo="o/r", scope=(), **kw):
+        body = "" if scope == () else block(n, scope)
+        self.issues[repo, str(n)] = {"title": "Thing", "state": "OPEN", "labels": [], "body": body, "author": {"login": "owner"}} | kw
+
+    def pr(self, num, branch, repo="o/r", files="", **kw):
+        self.prs.setdefault(repo, []).append({"number": num, "url": f"https://github.com/{repo}/pull/{num}", "state": "OPEN",
+                                              "headRefName": branch, "labels": [], "isCrossRepository": False, "isDraft": False, "body": ""} | kw)
+        self.files[repo, str(num)] = files
+
+    def __call__(self, cmd, cwd=None, env=None):
+        c = [str(x) for x in cmd]
+        line = " ".join(c)
+        self.calls.append(line)
+        for pat, text in self.down.items():
+            if re.search(pat, f"{line} @{Path(cwd or '.').name}"):
+                fx.refuse(f"`{' '.join(c[:3])}` failed: {text}", "fix the cause above, then rerun")
+        if c[0] == "git":
+            return "" if c[1] in ("fetch", "push") else FakeRun.real(c, cwd)
+        repo = c[c.index("-R") + 1] if "-R" in c else None
+        if c[1:3] == ["api", "user"]:
+            return "owner"
+        if c[1:3] == ["pr", "list"]:  # newest first, as gh lists them
+            got = sorted(self.prs.get(repo, []), key=lambda p: -p["number"])
+            if c[c.index("--state") + 1] == "open":
+                got = [p for p in got if p["state"] == "OPEN"]
+            got = [{k: v for k, v in p.items() if k in c[c.index("--json") + 1].split(",")} for p in got]
+            return json.dumps(got[:int(c[c.index("--limit") + 1]) if "--limit" in c else 30])
+        if c[1:3] == ["issue", "view"]:
+            if not (iss := self.issues.get((repo, c[3]))):
+                return fx.refuse(f"`gh issue view` failed: {GONE}", "fix the cause above, then rerun")
+            return json.dumps({k: v for k, v in iss.items() if k in c[c.index("--json") + 1].split(",")})
+        if m := re.fullmatch(r"repos/o/r/compare/([0-9a-f]{40})\.\.\.([0-9a-f]{40})", c[2]):
+            if (st := self.compare.get((m[1], m[2]))) is None:
+                return fx.refuse("`gh api` failed: HTTP 404: Not Found", "fix the cause above, then rerun")  # GitHub never got it
+            return json.dumps({"status": st}) if st.isalpha() else st
+        if m := re.fullmatch(r"repos/(.+?)/pulls/(\d+)/files\?per_page=100", c[2]):
+            assert "--paginate" in c and c[c.index("--jq") + 1] == ".[] | .filename, (.previous_filename // empty)", c
+            return self.files[m[1], m[2]]
+        return ""
+
+
+class WorkTest(FlowTest):
+    def setUp(self):
+        super().setUp()
+        self.w = Work()
+        for k in ("FACTORY_NEXT", "FACTORY_OWNER"):
+            os.environ.pop(k, None)
+
+    def fresh(self):  # for a subTest that needs its own repo and home
+        self.tearDown()
+        self.setUp()
+
+    def setup_main(self, cfg='project = "demo"\n', files=("textkit/words.py",)):
+        main = super().setup_main(cfg)
+        for f in files:
+            write(main / f, "x\n")
+        git(main, "add", "-A")
+        git(main, "commit", "-q", "-m", "files")
+        self.remote_head(main)
+        return main
+
+    def add_wt(self, n, changes=None, spec=None, **state):  # a worktree as fx shape leaves it, with committed changes
+        wt = self.tmp / "wts" / f"{n}-thing"
+        git(self.main, "worktree", "add", "-q", "-b", f"f/{n}-thing", str(wt), "origin/HEAD")
+        for rel, text in (changes or {}).items():
+            write(wt / rel, text)
+        if changes:
+            git(wt, "add", "-A")
+            git(wt, "commit", "-q", "-m", "work")
+        if spec is not None:
+            write(wt / ".factory" / "work" / str(n) / "spec.md", spec)
+            state["spec_path"] = f".factory/work/{n}/spec.md"
+        fl.save_state(fl.repo_ctx(wt), issue=str(n), branch=f"f/{n}-thing", **({"phase": "build", "tier": 1} | state))
+        return wt
+
+    @contextlib.contextmanager
+    def claude(self, listing="[]"):  # no claude call runs for real (CI has none; here `claude stop` would reach real sessions)
+        real, self.stopped = subprocess.run, []
+        def run(cmd, *a, **k):
+            if Path(cmd[0]).stem.lower() != "claude":
+                return real(cmd, *a, **k)
+            if cmd[1] == "stop":
+                self.stopped.append(cmd[2])
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            self.assertEqual(cmd[1:], ["agents", "--json"])
+            if isinstance(listing, Exception):
+                raise listing
+            out = listing
+            if self.stopped:  # a stopped session leaves the plain list (only --all has it)
+                out = json.dumps([r for r in json.loads(listing[listing.index("["):]) if r.get("id") not in self.stopped])
+            return mock.Mock(returncode=0, stdout=out, stderr="")
+        with mock.patch.object(flow.subprocess, "run", run):
+            yield
+
+    def go(self, *argv, cwd=None, launch=None, listing="[]"):
+        with contextlib.chdir(cwd or self.main), self.claude(listing), mock.patch.object(fx, "run", self.w), \
+                mock.patch.object(fx, "launch", side_effect=launch, return_value=0) as started:
+            code, self.out, self.err = tfx.call(*argv)
+        self.started = [(c.args[0]["repo"], c.args[1]) for c in started.call_args_list]
+        return code
+
+    def began(self, *ns, repo="o/r"):
+        self.assertEqual(self.started, [(repo, f"/factory:shape {n}") for n in ns], self.out + self.err)
+
+    def queue(self, main=None):
+        return [(e["issue"], e["reason"]) for e in fl.load_json((main or self.main) / ".factory" / "work" / "queue.json", [])]
+
+    def put(self, *ns, main=None):
+        flow.save_queue({"root": main or self.main}, [{"issue": str(n), "phase": "shape", "reason": "x", "queued_at": "t", "force": False}
+                                                      for n in ns])
+
+
+class Cap(WorkTest):
+    def test_QueuesAndForceBypasses(self):
+        self.setup_main()
+        self.add_wt(3, sessions=["s3"])
+        self.add_wt(4, sessions=["s4a", "s4b"])
+        self.w.issue(7)
+        busy = agents(("s3", "working"), ("s4b", "blocked"), ("s9", "working"))
+        self.assertEqual(self.go("shape", "7", listing=busy), 0, self.err)
+        self.began()
+        self.assertIn("queued: 2 sessions running (max_parallel_sessions = 2)\nNext: fx advance", self.out)
+        e = fl.load_json(self.main / ".factory" / "work" / "queue.json")[0]
+        self.assertEqual({k: e[k] for k in ("issue", "phase", "reason", "force")},
+                         {"issue": "7", "phase": "shape", "reason": "2 sessions running (max_parallel_sessions = 2)", "force": False})
+        self.assertFalse((self.tmp / "wts" / "7-thing").exists())
+        self.go("shape", "--force", "7", listing=busy)
+        self.began(7)
+
+    def test_QueuedAgainKeepsItsPlace(self):
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        self.add_wt(3, sessions=["s3"])
+        self.put(7, 8)
+        self.w.issue(7)
+        self.go("shape", "7", listing=agents(("s3", "working")))
+        self.assertEqual(self.queue(), [("7", "1 sessions running (max_parallel_sessions = 1)"), ("8", "x")])
+        self.assertEqual(fl.load_json(self.main / ".factory" / "work" / "queue.json")[0]["queued_at"], "t")
+
+    def test_ARerunOnItsOwnWorktreeStarts(self):  # a Blocker was answered: it resumes work already started
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        self.add_wt(3, sessions=["s3"])
+        self.w.issue(3)
+        self.go("shape", "3", listing=agents(("s3", "working")))
+        self.began(3)
+
+    def test_EndedSessionsDoNotCount(self):
+        for state in ("finished", "stopped", "exited", "done", "completed", "Done", "failed"):
+            with self.subTest(state):
+                self.fresh()
+                self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+                self.add_wt(3, sessions=["s3"])
+                self.w.issue(7)
+                self.go("shape", "7", listing=agents(("s3", state)))
+                self.began(7)
+
+    def test_ASessionThatHandedOverHoldsNoSlot(self):  # its row can read `working` and idle long after its turn (real rows)
+        row = lambda sid, state, status: {"id": sid, "sessionId": sid, "kind": "background", "state": state} | ({"status": status} if status else {})  # noqa: E731
+        for first, last, counts in ((("working", "idle"), ("done", "idle"), False), (("working", None), ("done", "idle"), False),
+                                    (("blocked", "idle"), ("done", "idle"), False), (("working", "busy"), ("done", "idle"), True),
+                                    (("blocked", "waiting"), ("done", "idle"), True), (("done", "busy"), ("done", "idle"), False),
+                                    (("working", "idle"), ("working", "idle"), True), (("working", "idle"), ("working", None), True)):
+            with self.subTest(first=first, last=last):
+                self.fresh()
+                self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+                self.add_wt(3, sessions=["s3a", "s3b"])
+                self.w.issue(7)
+                self.go("shape", "7", listing=json.dumps([row("s3a", *first), row("s3b", *last)]))
+                self.began(*([] if counts else [7]))
+
+    def test_AnInteractiveRowHasNoState(self):  # only `status`, and the owner may have resumed a session by hand
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        self.add_wt(3, sessions=["s3-full"])
+        self.w.issue(7)
+        self.go("shape", "7", listing=json.dumps([{"sessionId": "s3-full", "kind": "interactive", "status": "busy"}]))
+        self.assertIn("queued: 1 sessions running", self.out)
+
+    def test_FallsBackToStateWhenAgentsFails(self):
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        self.add_wt(4, sessions=["s4"], ship="ok")  # shipped: not counted
+        self.w.issue(7)
+        for i, listing in enumerate(("warning: no agents\nnot json", "[1, 2]", '[{"state": "working"}]', "", FileNotFoundError("claude"),
+                                     subprocess.TimeoutExpired("claude", 60), agents(("s3", "working"), ids=("id",)))):
+            with self.subTest(listing=listing):
+                self.add_wt(3, sessions=["s3"], phase="shape") if not i else None
+                self.go("shape", "7", listing=listing)
+                self.assertIn("queued: 1 sessions running (max_parallel_sessions = 1)", self.out)
+                self.began()
+
+    def test_OneCapPerPass(self):  # the sessions this pass starts count too
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 2\n')
+        self.add_wt(3, sessions=["s3"])
+        for n in (7, 8, 9):
+            self.w.issue(n)
+        self.put(8, 7, 9)
+        self.assertEqual(self.go("advance", listing=agents(("s3", "working"))), 0)
+        self.began(8)  # queue order, not number order
+        self.assertEqual(self.queue(), [(n, "2 sessions running (max_parallel_sessions = 2)") for n in ("7", "9")])
+        self.assertIn("fx advance: started 1, queued 2, failed 0", self.out)
+
+    def test_NoStoredSessionNeedsNoCall(self):
+        self.setup_main()
+        self.w.issue(7)
+        self.go("shape", "7", listing=AssertionError("claude was called"))
+        self.began(7)
+
+    def test_RowsWithoutTheIdFxStoresFallBack(self):  # fx stores the short id: a listing without it can't be matched
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        self.add_wt(3, sessions=["s3"])
+        self.w.issue(7)
+        self.go("shape", "7", listing=agents(("s3", "working"), ids=("sessionId",)))
+        self.assertIn("queued: 1 sessions running", self.out)
+        both = json.dumps([{"sessionId": "owner-own", "kind": "interactive", "status": "busy"}, *json.loads(agents(("s3", "done")).split("\n")[1])])
+        self.go("shape", "7", listing=both)  # the owner's own session has no id: that is no reason to fall back
+        self.began(7)
+
+    def test_ARowWithoutSessionIdIsNoReasonToFallBack(self):  # documented as present "when set"
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        self.add_wt(3, sessions=["s3"])
+        self.w.issue(7)
+        rows = [{"kind": "interactive", "status": "busy"}, {"id": "s3", "kind": "background", "state": "done"}]
+        self.go("shape", "7", listing=json.dumps(rows))
+        self.began(7)
+        rows[1]["state"] = "working"
+        self.w.issue(8)
+        self.go("shape", "8", listing=json.dumps(rows))
+        self.assertIn("queued: 1 sessions running", self.out)
+
+    def test_AFailedReadAfterAStartKeepsTheCap(self):  # the heavy PR list times out about 1 time in 5
+        for cap, scope in ((1, ()), (4, ["README.md"])):
+            with self.subTest(cap=cap):
+                self.fresh()
+                self.setup_main(f'project = "demo"\n[authority]\nmax_parallel_sessions = {cap}\n')
+                for n in (7, 8):
+                    self.w.issue(n, scope=scope)
+                self.put(7, 8)
+                self.go("advance", launch=lambda *a: self.w.down.update({"pr list": "HTTP 504"}))
+                self.began(7)
+                self.assertIn("started 1, queued 1", self.out)
+                self.assertEqual([n for n, _ in self.queue()], ["8"])
+
+    def unknown_start(self, rc=0):  # `claude --bg` answers, without a line fx can read an id from
+        real, starts = subprocess.run, []
+        def run(cmd, *a, **k):
+            if cmd[1:2] == ["--bg"]:
+                starts.append(cmd[2])
+                return mock.Mock(returncode=rc, stdout="started session x" if not rc else "", stderr="" if not rc else "no trust")
+            return mock.Mock(returncode=0, stdout="[]", stderr="") if cmd[1:] == ["agents", "--json"] else real(cmd, *a, **k)
+        return starts, mock.patch.object(flow.subprocess, "run", run)
+
+    def passes(self, n, patched):
+        out = err = ""
+        for _ in range(n):
+            with contextlib.chdir(self.main), mock.patch.object(fx, "run", self.w), patched:
+                _, out, err = tfx.call("advance")
+        return out, err
+
+    GAVE_NO_ID = "claude --bg gave no session id: started session x\nNext: see `claude agents`; if it isn't there, rerun fx shape"
+
+    def test_AnUnclearStartLeavesTheQueue(self):  # exit 0, no id: it may be running, so no pass starts it again
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        self.w.issue(7)
+        self.w.issue(8)
+        self.put(7, 8)
+        starts, patched = self.unknown_start()
+        out, err = self.passes(1, patched)
+        self.assertEqual(starts, ["/factory:shape 7"])
+        self.assertIn(self.GAVE_NO_ID, err)
+        self.assertIn("fx advance: 7: left the queue: its start is unclear", err)
+        self.assertIn("started 0, queued 1, failed 0", out)  # in its own pass it still fills the slot
+        self.assertEqual([n for n, _ in self.queue()], ["8"])
+        self.passes(2, patched)
+        self.assertEqual(starts, ["/factory:shape 7", "/factory:shape 8"])
+        self.assertEqual(self.queue(), [])
+        self.go("status")
+        self.assertIn("7      T1    shape", self.out)  # the worktree keeps it in sight
+
+    def test_AnUnclearStartByHandLeavesTheQueueToo(self):
+        for argv in (("shape", "7"), ("shape", "7", "--force")):
+            for queued in (False, True):
+                with self.subTest(argv, queued=queued):
+                    self.fresh()
+                    self.setup_main()
+                    self.w.issue(7)
+                    if queued:
+                        self.put(7)
+                    starts, patched = self.unknown_start()
+                    with contextlib.chdir(self.main), mock.patch.object(fx, "run", self.w), patched:
+                        code, _, err = tfx.call(*argv)
+                    self.assertEqual(code, 1)
+                    self.assertIn(self.GAVE_NO_ID, err)
+                    self.assertEqual(self.queue(), [])
+                    self.passes(1, patched)
+                    self.assertEqual(starts, ["/factory:shape 7"])
+
+    def test_AStartWhoseStateCannotBeSavedIsUnclear(self):  # claude started: whatever happens next, no pass starts it again
+        self.setup_main()
+        self.w.issue(7)
+        self.put(7)
+        starts, real = [], subprocess.run
+        def run(cmd, *a, **k):
+            if cmd[1:2] == ["--bg"]:
+                starts.append(cmd[2])
+                return mock.Mock(returncode=0, stdout="backgrounded \u00b7 0000000a", stderr="")
+            return mock.Mock(returncode=0, stdout="[]", stderr="") if cmd[1:] == ["agents", "--json"] else real(cmd, *a, **k)
+        save = fl.save_state
+        def full(ctx, **k):
+            if "launches" in k:
+                raise PermissionError(13, "in use")
+            return save(ctx, **k)
+        with mock.patch.object(fl, "save_state", full):
+            _, err = self.passes(1, mock.patch.object(flow.subprocess, "run", run))
+        self.assertIn("0000000a", err)
+        self.assertIn("in use", err)
+        self.passes(2, mock.patch.object(flow.subprocess, "run", run))
+        self.assertEqual((starts, self.queue()), (["/factory:shape 7"], []))
+
+    def test_AClearStartCounts(self):  # each launch is counted, with or without an id
+        self.setup_main()
+        self.w.issue(7)
+        starts, patched = self.unknown_start()
+        for n in (1, 2):
+            with contextlib.chdir(self.main), mock.patch.object(fx, "run", self.w), patched:
+                tfx.call("shape", "7", "--force")
+            self.assertEqual(flow.wts_of(fl.repo_ctx(self.main))["7"]["state"]["launches"], n)
+
+    def test_AFailedClaudeIsTriedAgain(self):  # exit code 1: nothing started
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        self.w.issue(7)
+        self.put(7)
+        starts, patched = self.unknown_start(rc=1)
+        for _ in range(2):
+            with contextlib.chdir(self.main), mock.patch.object(fx, "run", self.w), patched:
+                tfx.call("advance")
+        self.assertEqual(len(starts), 2)
+
+    def test_AWorktreeWhoseStartFailedStillWaits(self):  # only a start that got a session resumes past the cap
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        self.add_wt(3, sessions=["s3"])
+        self.add_wt(7, phase="shape")
+        self.w.issue(7)
+        self.go("shape", "7", listing=agents(("s3", "working")))
+        self.assertIn("queued: 1 sessions running", self.out)
+        self.began()
+
+    def test_TheFallbackCountsABuildToo(self):
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        self.add_wt(3, sessions=["s3"], phase="build")
+        self.w.issue(7)
+        self.go("shape", "7", listing="not json")
+        self.assertIn("queued: 1 sessions running", self.out)
+
+    def test_TheQueueIsTheMainCheckouts(self):  # from any worktree of the repo
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        wt = self.add_wt(3, sessions=["s3"])
+        self.w.issue(7)
+        self.go("shape", "7", cwd=wt, listing=agents(("s3", "working")))
+        self.assertEqual([n for n, _ in self.queue()], ["7"])
+        self.assertFalse((wt / ".factory" / "work" / "queue.json").exists())
+
+    def test_TheFallbackNeedsASession(self):  # a worktree whose start failed runs nothing: it must not wait for itself
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        self.add_wt(2, sessions=["s2"], ship="ok")
+        self.add_wt(7, phase="shape")
+        self.w.issue(7)
+        self.put(7)
+        self.go("advance", listing="not json")
+        self.began(7)
+
+
+class Overlap(WorkTest):
+    def test_QueuesBehindTheEarlierIssue(self):
+        self.setup_main()
+        self.add_wt(3, spec=block(3, ["textkit/**"]).split("-->\n", 1)[1].rsplit("<!--", 1)[0])
+        self.add_wt(5, changes={"README.md": "# changed\n"})  # no spec anywhere: only its changed files count
+        self.w.issue(3)
+        self.w.issue(5)
+        for scope, why in ((["textkit/words.py"], "waits for #3 (overlap: textkit/words.py)"),
+                           (["README.md"], "waits for #5 (overlap: README.md)"),
+                           ([], "waits for #3 (overlap: textkit/words.py)"),  # empty scope: every tracked file (until R1)
+                           (None, "waits for #3 (overlap: textkit/words.py)")):
+            with self.subTest(scope=scope):
+                self.w.issue(7, scope=scope)
+                self.assertEqual(self.go("shape", "7"), 0, self.err)
+                self.assertIn(f"queued: {why}\nNext: fx advance", self.out)
+                self.began()
+                self.assertEqual(self.queue(), [("7", why)])
+        self.put()
+        self.w.issue(7, scope=["src/**"])
+        self.go("shape", "7")
+        self.began(7)
+
+    def test_ForceBypasses(self):
+        self.setup_main()
+        self.add_wt(3, changes={"README.md": "z\n"})
+        self.w.issue(3)
+        self.w.issue(7, scope=["README.md"])
+        self.go("shape", "7", "--force")
+        self.began(7)
+
+    def test_OnlyEarlierIssuesHold(self):
+        self.setup_main()
+        self.add_wt(3, changes={"README.md": "z\n"})
+        self.w.issue(2, scope=["README.md"])
+        self.go("shape", "2")
+        self.began(2)
+
+    def test_NoSpecAndNoChangesOverlapsNothing(self):  # a T0 issue, before its first commit
+        self.setup_main()
+        self.add_wt(3, changes={"README.md": "z\n"})
+        self.w.issue(3)
+        self.w.issue(7)
+        self.go("shape", "7")
+        self.began(7)
+
+    def test_AnUnreadableHeaderCountsAsEveryFile(self):
+        self.setup_main()
+        self.add_wt(3, changes={"README.md": "z\n"})
+        self.w.issue(3)
+        for header in ("scope = [", 'scope = "x"\nscope = 1', "scope = [1]", "scope = 3", 'scope = "README.md"', 'scope = "x/**"', 'scope = {a = 1}'):
+            with self.subTest(header):
+                self.w.issue(7, body=block(7, None, header + "\n"))
+                self.go("shape", "7")
+                self.assertIn("queued: waits for #3 (overlap: README.md)", self.out, self.err)
+
+    def test_UnusualNames(self):  # git and gh quote them unless asked not to
+        for f in ("docs/my file.md", "docs/caf\u00e9.md", "docs/a\tb.md" if os.name != "nt" else "docs/\u65e5\u672c.md"):
+            with self.subTest(ascii(f)):
+                self.fresh()
+                self.setup_main(files=(f,))
+                self.add_wt(3, changes={f: "z\n"})
+                self.w.issue(3)
+                self.w.issue(7, scope=[f])
+                self.go("shape", "7")
+                self.assertIn(f"queued: waits for #3 (overlap: {f})", self.out)
+
+    def test_ARenameTouchesBothNames(self):
+        self.setup_main()
+        wt = self.add_wt(3)
+        git(wt, "mv", "textkit/words.py", "textkit/new.py")
+        git(wt, "commit", "-q", "-m", "mv")
+        self.w.issue(3)
+        self.w.issue(7, scope=["textkit/words.py"])
+        self.go("shape", "7")
+        self.assertIn("overlap: textkit/words.py", self.out)
+
+    def test_FilesAddedOnTheBranchCount(self):  # in no scope and not on the default branch yet
+        self.setup_main()
+        self.add_wt(3, changes={"new/a.py": "z\n"})
+        self.add_wt(7, changes={"new/a.py": "y\n"})
+        self.w.issue(3)
+        self.w.issue(7)
+        with mock.patch.object(fx, "run", self.w), contextlib.chdir(self.main):
+            r = fx.collect()[0]
+            self.assertEqual(flow.overlap(r, "7", ""), "waits for #3 (overlap: new/a.py)")
+
+    def test_APrFromElsewhere(self):  # no local worktree: the files its PR changes
+        self.setup_main()
+        self.w.issue(4)
+        self.w.issue(7, scope=["textkit/*.py"])
+        self.w.pr(40, "f/4-other", files="docs/x.md\ntextkit/words.py")
+        self.go("shape", "7")
+        self.assertIn("queued: waits for #4 (overlap: textkit/words.py)", self.out)
+
+    def test_AnOldPrPastTheNewestHundredCounts(self):
+        self.setup_main()
+        self.w.issue(4)
+        self.w.issue(7, scope=["textkit/*.py"])
+        self.w.pr(1, "f/4-other", files="textkit/words.py")
+        for i in range(100, 230):
+            self.w.pr(i, f"dependabot/{i}")
+        self.go("shape", "7")
+        self.assertIn("queued: waits for #4 (overlap: textkit/words.py)", self.out)
+        self.put(7)
+        self.go("advance")
+        self.assertEqual(self.queue(), [("7", "waits for #4 (overlap: textkit/words.py)")])
+
+    def test_UnknownFilesWait(self):  # never a start on a failed read; --force is the way past it
+        self.setup_main()
+        self.w.issue(4)
+        self.w.pr(40, "f/4-other")
+        self.w.issue(7, scope=["README.md"])
+        self.w.down = {"pulls/40/files": "HTTP 406: the diff is too large"}
+        self.go("shape", "7")
+        self.assertIn("queued: waits for #4 (its files are unknown: `gh api", self.out)
+        self.began()
+
+    def test_AFailedPrListNeverStarts(self):
+        self.setup_main()
+        self.w.issue(7)
+        self.w.down = {"pr list .*--state open": "HTTP 504"}
+        self.assertEqual(self.go("shape", "7"), 1)
+        self.assertIn("HTTP 504", self.err)
+        self.began()
+
+    def test_AForksPrHoldsNothing(self):
+        self.setup_main()
+        self.w.issue(4)
+        self.w.issue(7, scope=["textkit/*.py"])
+        self.w.pr(40, "f/4-other", files="textkit/words.py", isCrossRepository=True)
+        self.go("shape", "7")
+        self.began(7)
+
+    def test_WhatEndedHoldsNothing(self):
+        url3 = "https://github.com/o/r/pull/30"
+        def closed():
+            self.w.issue(3, state="CLOSED")
+        def deleted():  # the worktree is still there
+            pass
+        def merged():
+            self.w.issue(3)
+            self.w.pr(30, "f/3-thing", state="MERGED")
+        for end in (closed, deleted, merged):
+            with self.subTest(end.__name__):
+                self.fresh()
+                self.setup_main()
+                self.add_wt(3, changes={"README.md": "z\n"}, **({"pr": url3} if end is merged else {}))
+                end()
+                self.w.issue(7, scope=["README.md"])
+                self.go("shape", "7")
+                self.began(7)
+
+    def test_AWorktreeDeletedByHandHoldsNothing(self):  # git still lists it until `git worktree prune`
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                self.fresh()
+                self.setup_main()
+                shutil.rmtree(self.add_wt(3, changes={"README.md": "z\n"}))
+                self.w.issue(3)
+                self.w.issue(7, scope=["README.md"])
+                if queued:
+                    self.put(7)
+                self.assertEqual(self.go("advance") if queued else self.go("shape", "7"), 0, self.err)
+                self.began(7)
+
+    def test_AWorktreeDeletedByHandWithAPr(self):  # its PR's files still count
+        self.setup_main()
+        shutil.rmtree(self.add_wt(3))
+        self.w.issue(3)
+        self.w.pr(40, "f/3-thing", files="README.md")
+        self.w.issue(7, scope=["README.md"])
+        self.assertEqual(self.go("shape", "7"), 0, self.err)
+        self.assertIn("queued: waits for #3 (overlap: README.md)", self.out)
+
+    def test_ItsOwnWorktreeDeletedByHand(self):  # git's own answer says what to do
+        self.setup_main()
+        self.add_wt(3)
+        shutil.rmtree(self.add_wt(7))
+        self.w.issue(3)
+        self.w.issue(7, scope=["textkit/words.py"])
+        self.assertEqual(self.go("shape", "7"), 1)
+        self.assertIn("prune", self.err)
+        self.began()
+
+    def test_AQueuedIssueHoldsLaterOnes(self):
+        self.setup_main()
+        self.put(4)
+        self.w.issue(4, scope=["README.md"])
+        self.w.issue(7, scope=["README.md"])
+        self.go("shape", "7")
+        self.assertIn("queued: waits for #4 (overlap: README.md)", self.out)
+
+    def test_NoDefaultBranchIsNoReasonToStart(self):  # unreadable tracked files are not an empty set
+        self.setup_main()
+        self.add_wt(3, changes={"README.md": "z\n"})
+        git(self.main, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        self.w.issue(3)
+        self.w.issue(7, scope=["README.md"])
+        self.put(7)
+        self.go("advance")
+        self.began()
+        self.assertIn("start failed: `git ls-tree` failed", self.queue()[0][1])
+
+    def test_OverlappingIssuesNeverStartInOnePass(self):
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 4\n')
+        self.put(5, 6)
+        for n in (5, 6):
+            self.w.issue(n, scope=["README.md"])
+        self.go("advance")
+        self.began(5)
+        self.assertEqual(self.queue(), [("6", "waits for #5 (overlap: README.md)")])
+
+    def test_AT0BuildHoldsOnlyWhatItChanged(self):  # fx build gives a T0 intent.md, which is not a spec
+        self.setup_main(files=("textkit/words.py", "docs/a.md"))
+        wt = self.add_wt(3, changes={"docs/a.md": "z\n"}, tier=0, spec_path=".factory/work/3/intent.md")
+        write(wt / ".factory" / "work" / "3" / "intent.md", "# Thing\n\nfix a typo\n")
+        self.w.issue(3)
+        self.w.issue(7, scope=["textkit/**"])
+        self.go("shape", "7")
+        self.began(7)
+        self.w.issue(8, scope=["docs/*.md"])  # what it changed still counts
+        self.go("shape", "8")
+        self.assertIn("waits for #3 (overlap: docs/a.md)", self.out)
+
+    def test_ASpecThatIsMissingOnDiskComesFromTheIssue(self):
+        self.setup_main()
+        self.add_wt(3, spec_path=".factory/work/3/spec.md")
+        self.w.issue(3, scope=["README.md"])
+        self.w.issue(7, scope=["README.md"])
+        self.go("shape", "7")
+        self.assertIn("queued: waits for #3 (overlap: README.md)", self.out, self.err)
+
+    def test_TheBasesOwnChangesAreNotTheBranchs(self):  # origin/HEAD moved on after the branch started
+        self.setup_main()
+        self.add_wt(3, changes={"textkit/words.py": "z\n"})
+        write(self.main / "README.md", "# moved on\n")
+        git(self.main, "commit", "-qam", "base")
+        self.remote_head(self.main)
+        self.w.issue(3)
+        self.w.issue(7, scope=["README.md"])
+        self.go("shape", "7")
+        self.began(7)
+
+    def test_AWorktreeWithoutStateCountsItsChanges(self):
+        self.setup_main()
+        wt = self.add_wt(3, changes={"README.md": "z\n"})
+        (wt / ".factory" / "work" / "3" / "state.json").unlink()
+        self.w.issue(3)
+        self.w.issue(7, scope=["README.md"])
+        self.go("shape", "7")
+        self.assertIn("queued: waits for #3 (overlap: README.md)", self.out)
+
+    def test_APrAheadOfItsWorktreeCountsToo(self):  # pushed from another machine, or by the merger
+        self.setup_main()
+        self.add_wt(3, changes={"docs/x.md": "z\n"})
+        self.w.pr(30, "f/3-thing", files="docs/x.md\nREADME.md")
+        self.w.issue(3)
+        self.w.issue(7, scope=["README.md"])
+        self.go("shape", "7")
+        self.assertIn("queued: waits for #3 (overlap: README.md)", self.out)
+
+    def test_EachIssueIsReadOncePerPass(self):  # spec: about 10 gh calls per repo per pass
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 8\n')
+        for n in (1, 2, 3, 4):
+            self.w.issue(n)
+            self.w.pr(40 + n, f"f/{n}-x", files="textkit/words.py" if n == 4 else "other.md")
+        for n in (10, 11, 12, 13):
+            self.w.issue(n, scope=["textkit/**"])
+        self.put(10, 11, 12, 13)
+        self.go("advance")
+        self.assertEqual(self.queue(), [(str(n), "waits for #4 (overlap: textkit/words.py)") for n in (10, 11, 12, 13)])
+        reads = [c for c in self.w.calls if "issue view" in c or "/files" in c]
+        self.assertEqual(len(reads), 12, reads)
+        self.assertEqual(len(set(reads)), 12)
+
+    def test_AStartedBranchIsReadAgain(self):  # its branch may already have commits, unknown while it was only queued
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 8\n')
+        git(self.main, "branch", "f/8-thing")
+        wt = self.add_wt(6)
+        git(wt, "checkout", "-q", "f/8-thing")
+        write(wt / "README.md", "z\n")
+        git(wt, "commit", "-qam", "work")
+        git(self.main, "worktree", "remove", "--force", str(wt))
+        for n, scope in ((7, ["textkit/**"]), (8, ["src/**"]), (9, ["README.md", "x"]), (10, ["README.md"])):
+            self.w.issue(n, scope=scope)
+        self.put(10, 8, 9)
+        self.w.issue(10, scope=["README.md"])
+        self.put(8, 9)
+        self.go("advance")
+        self.began(8)
+        self.assertEqual(self.queue(), [("9", "waits for #8 (overlap: README.md)")])
+
+    def test_ABranchReadBeforeItsStartIsReadAgain(self):  # 9 was compared with the queued 8, whose branch has a commit
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 8\n')
+        wt = self.add_wt(8)
+        write(wt / "README.md", "z\n")
+        git(wt, "commit", "-qam", "work")
+        git(self.main, "worktree", "remove", "--force", str(wt))
+        for n, scope in ((8, ["src/**"]), (9, ["README.md"]), (10, ["README.md"])):
+            self.w.issue(n, scope=scope)
+        self.put(9, 8, 10)
+        self.go("advance")
+        self.began(9, 8)
+        self.assertEqual(self.queue(), [("10", "waits for #8 (overlap: README.md)")])  # 8's commit, not only 9's scope
+
+    def test_ScopeAndChangesBothCount(self):
+        self.setup_main()
+        self.add_wt(3, changes={"README.md": "z\n"}, spec=block(3, ["textkit/**"]).split("-->\n", 1)[1].rsplit("<!--", 1)[0])
+        self.w.issue(3)
+        self.w.issue(7, scope=["README.md"])
+        self.go("shape", "7")
+        self.assertIn("queued: waits for #3 (overlap: README.md)", self.out)
+
+    def test_TheEarliestOneIsNamed(self):
+        self.setup_main()
+        for n in (3, 16):
+            self.add_wt(n, changes={"README.md": f"{n}\n"})
+            self.w.issue(n)
+        self.w.issue(20, scope=["README.md"])
+        self.go("shape", "20")
+        self.assertIn("queued: waits for #3 ", self.out)
+
+    def test_AnInvalidGlobCountsAsEveryFile(self):  # e.g. a Next.js folder: [post-id] is no character range
+        self.setup_main()
+        self.add_wt(3)
+        self.w.issue(3, scope=["app/[post-id]/page.tsx"])
+        self.w.issue(7, scope=["README.md"])
+        self.assertEqual(self.go("shape", "7"), 0, self.err)
+        self.assertIn("queued: waits for #3 (overlap: README.md)", self.out)
+
+    def test_AClosedPrBeingRedoneHolds(self):  # fx build/shape again after its PR was closed unmerged: it isn't shipped any more
+        for again in ("build", "shape"):
+            with self.subTest(again):
+                self.fresh()
+                self.setup_main()
+                self.add_wt(3, changes={"README.md": "z\n"}, sessions=["s3"], pr="https://github.com/o/r/pull/30", ship="ok")
+                self.w.pr(30, "f/3-thing", state="CLOSED")
+                self.w.issue(3, scope=["README.md"])
+                self.w.issue(7, scope=["README.md"])
+                self.assertEqual(self.go(again, "3"), 0, self.err)
+                self.go("shape", "7", listing=agents(("s3", "working")))
+                self.assertIn("queued: waits for #3 (overlap: README.md)", self.out)
+                self.began()
+
+    def test_OnlyALiveRedoHolds(self):  # guide: a change holds others until its PR merges or closes
+        for pr in ("CLOSED", "MERGED"):
+            for ship in (None, "failed:verify", "ok"):
+                for session in ("working", "done"):
+                    with self.subTest(pr, ship=ship, session=session):
+                        self.fresh()
+                        self.setup_main()
+                        self.add_wt(3, changes={"README.md": "z\n"}, sessions=["s3"], pr="https://github.com/o/r/pull/30", ship=ship)
+                        self.w.pr(30, "f/3-thing", state=pr)
+                        self.w.issue(3, scope=["README.md"])
+                        self.w.issue(7, scope=["README.md"])
+                        self.go("shape", "7", listing=agents(("s3", session)))
+                        holds = session == "working" and ship != "ok"
+                        self.began(*([] if holds else [7]))
+                        self.assertEqual("waits for #3" in self.out, holds)
+
+    def test_AFailedShipStaysListedUntilTheNextShip(self):  # a build that dies must not take the line with it
+        for again in ("build", "shape"):
+            with self.subTest(again):
+                self.fresh()
+                self.setup_main()
+                self.add_wt(3, sessions=["s3"], ship="failed:verify")
+                self.w.issue(3, scope=["README.md"])
+                self.assertEqual(self.go(again, "3"), 0, self.err)
+                self.go("status")
+                self.assertIn("- 3: ship failed at verify.", self.out)
+
+
+class Advance(WorkTest):
+    def test_DropsWhatEnded(self):
+        self.setup_main()
+        self.w.issue(7, state="CLOSED")
+        self.w.issue(9)
+        self.put(7, 8, 9)  # 8 was deleted or transferred
+        self.assertEqual(self.go("advance"), 0)
+        self.began(9)
+        self.assertEqual(self.queue(), [])
+
+    def test_OneUnreadableIssueNeverStopsTheOthers(self):
+        self.setup_main()
+        self.put(7, 9)
+        self.w.issue(7)
+        self.w.issue(9)
+        for text in ("HTTP 504", "Could not resolve to a Repository with the name 'o/r'."):  # neither says the issue is gone
+            with self.subTest(text):
+                self.put(7)
+                self.w.down = {"issue view 7": text}
+                self.go("advance")
+                self.assertEqual(self.queue(), [("7", f"start failed: `gh issue view` failed: {text}")])
+        self.put(7, 9)
+        self.go("advance")
+        self.began(9)
+
+    def test_ARefusedStartKeepsItsEntry(self):  # G6
+        self.setup_main()
+        self.put(7, 9)
+        self.w.issue(7, author={"login": "stranger"})
+        self.w.issue(9)
+        self.go("advance")
+        self.began(9)
+        self.assertEqual(self.queue()[0][0], "7")
+        self.assertIn("start failed: #7 was opened by stranger", self.queue()[0][1])
+
+    def test_AStartThatFailedIsRetried(self):  # the worktree exists by then: without a session it isn't started
+        for boom in (fx.Refused("claude --bg did not start: x\nNext: rerun"), FileNotFoundError(2, "no claude"), RuntimeError()):
+            with self.subTest(repr(boom)):
+                self.fresh()
+                self.setup_main()
+                self.put(7, 8)
+                self.w.issue(7)
+                self.w.issue(8)
+                self.go("advance", launch=[boom, 0])
+                self.assertEqual([x[1] for x in self.started], ["/factory:shape 7", "/factory:shape 8"])
+                self.assertTrue(self.queue()[0][1].startswith("start failed: "), self.queue())
+                self.assertIn("started 1, queued 1", self.out)
+                self.go("advance")
+                self.began(7)
+                self.assertEqual(self.queue(), [])
+
+    def test_AnIssueAlreadyStartedIsDropped(self):  # fx shape --force, or another machine's PR
+        self.setup_main()
+        self.add_wt(7, sessions=["s7"])
+        self.w.pr(40, "f/8-thing")
+        self.w.issue(7)
+        self.w.issue(8)
+        self.put(7, 8)
+        self.go("advance")
+        self.began()
+        self.assertEqual(self.queue(), [])
+
+    def test_AnIssueQueuedWithItsPrOpenStarts(self):  # the owner asked with the PR there; only a later PR means "started"
+        for later in (False, True):
+            with self.subTest(later=later):
+                self.fresh()
+                self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+                self.add_wt(2, sessions=["s2"])
+                self.w.issue(2)
+                self.w.issue(7)
+                self.w.pr(70, "f/7-thing")
+                self.go("shape", "7", listing=agents(("s2", "working")))
+                self.assertIn("queued: 1 sessions running", self.out)
+                if later:
+                    self.w.pr(70, "f/7-thing", state="CLOSED")
+                    self.w.pr(71, "f/7-thing")
+                self.go("advance", listing=agents(("s2", "done")))
+                self.began(*([] if later else [7]))
+                self.assertEqual(self.queue(), [])
+                self.assertEqual("fx advance: 7: dropped from the queue: closed, or started already" in self.out, later)
+
+    def test_TheQueueIsSavedAfterEachStart(self):  # a crash later in the pass never starts it twice
+        self.setup_main()
+        self.put(7, 8)
+        self.w.issue(7)
+        self.w.issue(8)
+        with self.assertRaises(KeyboardInterrupt):
+            self.go("advance", launch=[0, KeyboardInterrupt])
+        self.assertEqual([n for n, _ in self.queue()], ["8"])
+
+    def test_FetchesBeforeItReadsTheBase(self):
+        self.setup_main()
+        self.put(7)
+        self.w.issue(7)
+        self.go("advance")
+        c = self.w.calls
+        self.assertLess(c.index("git fetch origin"), next(i for i, x in enumerate(c) if x.startswith("gh issue view")))
+        self.assertEqual(sum(x.startswith("gh pr list") for x in c), 2, c)  # the pass decided: the start doesn't decide again
+
+    def test_AnIdleRepoCostsOneCall(self):  # a watch pass with nothing queued
+        self.setup_main()
+        self.go("advance")
+        self.assertEqual(len(self.w.calls), 1, self.w.calls)
+
+    def test_CleansMergedWorktrees(self):  # the step bare fx had
+        self.setup_main()
+        self.w.issue(3)
+        self.w.issue(4)
+        head = fl.git(self.main, "rev-parse", "HEAD")
+        self.w.pr(30, "f/3-thing", state="MERGED", headRefOid=head)
+        self.w.pr(31, "f/4-thing", state="MERGED", headRefOid=head)
+        clean, dirty = self.add_wt(3, pr="https://github.com/o/r/pull/30"), self.add_wt(4, pr="https://github.com/o/r/pull/31")
+        write(dirty / "README.md", "dirty\n")
+        closed = self.add_wt(6, pr="https://github.com/o/r/pull/60")
+        self.w.pr(60, "f/6-thing", state="CLOSED")
+        with mock.patch.object(fx, "ledger"):
+            self.assertEqual(self.go("advance"), 0, self.err)
+        self.assertEqual((clean.exists(), dirty.exists(), closed.exists()), (False, True, True))
+        self.assertEqual((self.err, sorted(x for x in self.w.calls if "worktree remove" in x)), ("", [f"git worktree remove {clean}"]))
+
+    def test_AFailedCleanIsReportedAndThePassGoesOn(self):
+        self.setup_main()
+        self.add_wt(3, pr="https://github.com/o/r/pull/30")
+        self.w.pr(30, "f/3-thing", state="MERGED", headRefOid=fl.git(self.main, "rev-parse", "HEAD"))
+        self.put(7)
+        self.w.issue(7)
+        with mock.patch.object(fx, "ledger"):
+            self.w.down = {"worktree remove": "in use"}
+            self.go("advance")
+        self.assertIn("could not clean 3: `git worktree remove` failed: in use", self.err)
+        self.began(7)
+
+    def test_NotOnActions(self):  # FACTORY_NEXT: its queue would be thrown away, and nothing would start it later
+        self.setup_main()
+        self.w.issue(4)
+        self.w.issue(7, scope=["textkit/*.py"])
+        self.w.issue(8)
+        self.w.pr(40, "f/4-other", files="textkit/words.py")
+        with mock.patch.dict(os.environ, {"FACTORY_NEXT": str(self.tmp / "next"), "FACTORY_OWNER": "owner"}):
+            self.go("shape", "7")
+            self.began(7)
+            self.assertFalse(any(c.startswith("gh pr list") for c in self.w.calls))
+            self.put(8)
+            git(self.main, "checkout", "-q", "main")
+            self.go("advance")
+            self.began()
+        self.assertEqual(self.queue(), [("8", "x")])
+
+    def test_AStartByHandLeavesTheQueue(self):  # forced, or because it may start now: an old entry would start it again later
+        for argv in (("shape", "7", "--force"), ("shape", "7")):
+            with self.subTest(argv):
+                self.fresh()
+                self.setup_main()
+                self.put(6, 7)
+                self.w.issue(7)
+                self.w.issue(6)
+                self.go(*argv)
+                self.began(7)
+                self.assertEqual(self.queue(), [("6", "x")])
+
+    def test_AFailedForceKeepsItsEntry(self):
+        self.setup_main()
+        self.put(7)
+        self.w.issue(7)
+        self.assertEqual(self.go("shape", "7", "--force", launch=fx.Refused("no\nNext: x")), 1)
+        self.assertEqual(self.queue(), [("7", "x")])
+
+    def test_AFailedStartIsSaid(self):
+        self.setup_main()
+        self.put(7)
+        self.w.issue(7, author={"login": "stranger"})
+        self.go("advance")
+        self.assertIn("fx advance: 7: #7 was opened by stranger", self.err)
+
+    def test_AnUnreadableQueueIsNeverOverwritten(self):
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        self.add_wt(3, sessions=["s3"])
+        self.w.issue(7)
+        self.put(20, 21)
+        q = self.main / ".factory" / "work" / "queue.json"
+        good = q.read_bytes()
+        for bad in (b"[{", b"{}", b'[{"reason": "x"}]', b"[1]", b'[{"issue": "x"}]', b"null", b'[{"issue": "7"}]'):
+            with self.subTest(bad):
+                q.write_bytes(bad)
+                self.assertEqual(self.go("shape", "7", listing=agents(("s3", "working"))), 1)
+                self.assertEqual(q.read_bytes(), bad)
+                self.assertIn("queue.json is unreadable", self.err)
+                self.assertIn("Next: fix or delete it", self.err)
+        q.write_bytes(b"\xef\xbb\xbf" + good)  # Windows PowerShell writes a BOM
+        self.go("shape", "7", listing=agents(("s3", "working")))
+        self.assertEqual([n for n, _ in self.queue()], ["20", "21", "7"])
+
+    def test_AReaderNeverSeesHalfAQueue(self):  # written beside it, then swapped in; a busy file (Windows) is tried again
+        self.setup_main()
+        self.put(7)
+        before = self.queue()
+        with mock.patch.object(flow.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.put(8)
+        self.assertEqual(self.queue(), before)
+        real = os.replace
+        with mock.patch.object(flow.os, "replace", side_effect=[PermissionError(), PermissionError(), None]) as rep, \
+                mock.patch.object(flow.time, "sleep"):
+            rep.side_effect = lambda a, b: (_ for _ in ()).throw(PermissionError()) if rep.call_count < 3 else real(a, b)
+            self.put(9)
+        self.assertEqual([n for n, _ in self.queue()], ["9"])
+        with mock.patch.object(flow.os, "replace", side_effect=PermissionError), mock.patch.object(flow.time, "sleep"), \
+                self.assertRaises(PermissionError):
+            self.put(8)
+
+    def head(self, n):
+        return fl.git(self.tmp / "wts" / f"{n}-thing", "rev-parse", "HEAD")
+
+    def merged(self, n, **kw):
+        wt = self.add_wt(n, pr=f"https://github.com/o/r/pull/{n}0", sessions=[f"s{n}"])
+        self.w.pr(int(f"{n}0"), f"f/{n}-thing", state="MERGED", **({"headRefOid": fl.git(wt, "rev-parse", "HEAD")} | kw))
+        return wt
+
+    def test_CleaningKeepsCommitsGitHubNeverGot(self):  # a session still working after the merge; the pass runs unattended
+        self.setup_main()
+        late, done, behind = self.merged(3), self.merged(4), self.merged(5, headRefOid="0" * 40)
+        for wt in (late, behind):
+            write(wt / "more.py", "x\n")
+            git(wt, "add", "-A")
+            git(wt, "commit", "-q", "-m", "one more commit")
+        self.w.compare[self.head(5), "0" * 40] = "ahead"  # GitHub has it, under the App's merge; no local ref (pruned)
+        with mock.patch.object(fx, "ledger"):
+            self.assertEqual(self.go("advance"), 0, self.err)
+        self.assertEqual((late.exists(), done.exists(), behind.exists()), (True, False, False))
+        self.assertEqual(self.stopped, ["s4", "s5"])  # not the kept one's session
+        self.assertEqual(sum("/compare/" in c for c in self.w.calls), 2)  # none for the plain case
+        self.go("status")
+        self.assertIn("- `fx clean 3`", self.out)
+
+    def test_AnyFailedCleanLetsThePassGoOn(self):  # e.g. a file in use while it is archived
+        self.setup_main()
+        self.merged(3)
+        self.put(7)
+        self.w.issue(7)
+        with mock.patch.object(fx, "clean", side_effect=PermissionError(13, "in use")):
+            self.go("advance")
+        self.assertIn("could not clean 3: [Errno 13] in use", self.err)
+        self.began(7)
+
+    def test_AnIssueWhosePrWasClosedStartsAgain(self):  # queued again after the owner closed its PR unmerged
+        self.setup_main()
+        self.w.pr(40, "f/7-thing", state="CLOSED")
+        self.w.issue(7)
+        self.put(7)
+        self.go("advance")
+        self.began(7)
+
+    def test_CleaningNeedsGitHubsWord(self):  # diverged, behind or unreadable: the worktree stays, and the pass goes on
+        for status in ("diverged", "behind", None):
+            with self.subTest(status):
+                self.fresh()
+                self.setup_main()
+                wt = self.merged(3, headRefOid="0" * 40)
+                write(wt / "late.py", "fix\n")
+                git(wt, "add", "-A")
+                git(wt, "commit", "-q", "-m", "late")
+                if status:
+                    self.w.compare[self.head(3), "0" * 40] = status
+                self.put(7)
+                self.w.issue(7)
+                with mock.patch.object(fx, "ledger"):
+                    self.assertEqual(self.go("advance"), 0)
+                self.assertTrue(wt.exists())
+                self.began(7)
+
+    def test_AMergedWorktreeBeingRedoneStays(self):  # fx build after the merge: its session is live
+        for state, ship, kept in (("working", None, True), ("done", None, False), ("working", "ok", False)):
+            with self.subTest(state, ship=ship):
+                self.fresh()
+                self.setup_main()
+                wt = self.merged(3)
+                fl.save_state(fl.repo_ctx(wt), phase="build", sessions=["s3"], ship=ship)
+                with mock.patch.object(fx, "ledger"):
+                    self.assertEqual(self.go("advance", listing=agents(("s3", state))), 0, self.err)
+                self.assertEqual((wt.exists(), self.stopped), (kept, [] if kept else ["s3"]), self.out + self.err)
+
+    def inside(self, *argv):  # fx run in the merged worktree 3, with 7 queued
+        self.setup_main()
+        wt = self.merged(3)
+        self.w.issue(7)
+        self.put(7)
+        back = Path.cwd()
+        try:
+            os.chdir(wt)
+            with self.claude(), mock.patch.object(fx, "run", self.w), mock.patch.object(fx, "ledger"), \
+                    mock.patch.object(fx, "launch", return_value=0) as started:
+                code, self.out, self.err = tfx.call(*argv)
+            self.started = [(c.args[0]["repo"], c.args[1]) for c in started.call_args_list]
+            return code, wt, Path.cwd()
+        finally:
+            os.chdir(back)
+
+    def test_APassInTheWorktreeItCleans(self):
+        for argv in (("advance",), ()):
+            with self.subTest(argv):
+                self.fresh()
+                code, wt, cwd = self.inside(*argv)
+                self.assertEqual((code, wt.exists()), (0, False), self.err)
+                self.began(7)
+                self.assertTrue(cwd.samefile(self.main))
+                self.assertEqual("issue  tier" in self.out, not argv)
+
+    def test_APassInAWorktreeTheShellHolds(self):  # Windows: git empties it and can't remove it; the pass and the table go on
+        for argv in (("advance",), ()):
+            with self.subTest(argv):
+                self.fresh()
+                def emptied(ctx, i, pr):
+                    os.chdir(self.main)
+                    git(self.main, "worktree", "remove", "--force", str(ctx["root"]))
+                    Path(ctx["root"]).mkdir()
+                    fx.refuse("`git worktree remove` failed: Permission denied", "rerun")
+                with mock.patch.object(fx, "clean", emptied):
+                    code, wt, cwd = self.inside(*argv)
+                self.assertEqual((code, wt.exists()), (0, True), self.err)
+                self.assertIn("fx: could not clean 3: ", self.err)
+                self.began(7)
+                self.assertTrue(cwd.samefile(self.main))
+                self.assertEqual("issue  tier" in self.out, not argv)
+
+    def test_AKeptWorktreeSaysWhy(self):  # `fx clean` deletes those commits: the owner must know before running it
+        self.setup_main()
+        wt = self.merged(3)
+        write(wt / "late.py", "fix\n")
+        git(wt, "add", "-A")
+        git(wt, "commit", "-q", "-m", "late")
+        for argv in (("advance",), ()):
+            self.assertEqual(self.go(*argv), 0, self.err)
+            self.assertIn("fx: kept 3: it has commits its merged PR doesn't (fx clean 3 deletes them)", self.err)
+        self.assertTrue(wt.exists())
+
+    def test_AMalformedCompareLetsThePassGoOn(self):
+        for bad in ("", "<html>", "{}", "[]"):
+            with self.subTest(bad):
+                self.fresh()
+                self.setup_main()
+                wt = self.merged(3, headRefOid="0" * 40)
+                write(wt / "late.py", "fix\n")
+                git(wt, "add", "-A")
+                git(wt, "commit", "-q", "-m", "late")
+                self.w.compare[self.head(3), "0" * 40] = bad
+                self.put(7)
+                self.w.issue(7)
+                with mock.patch.object(fx, "ledger"):
+                    self.assertEqual(self.go("advance"), 0, self.err)
+                self.assertTrue(wt.exists())
+                self.assertIn("fx: could not clean 3: ", self.err)
+                self.began(7)
+
+    def test_ABadQueueNeverHidesTheTable(self):  # reading it to show it warns; only a start refuses
+        self.setup_main()
+        self.add_wt(3)
+        write(q := self.main / ".factory" / "work" / "queue.json", "[{")
+        for argv in ((), ("status",)):
+            with self.subTest(argv):
+                self.assertEqual(self.go(*argv), 0)
+                self.assertIn("3      T1", self.out)
+                self.assertIn("queue.json is unreadable", self.err)
+                self.assertNotIn("delete", self.err)
+        self.assertEqual(q.read_text("utf-8"), "[{")
+
+    def busy_queue(self, times):  # another fx is replacing it: Windows refuses the read for a moment
+        left, real = [times], Path.read_text
+        def read(p, *a, **k):
+            if p.name == "queue.json" and left[0]:
+                left[0] -= 1
+                raise PermissionError(13, "Permission denied")
+            return real(p, *a, **k)
+        return mock.patch.object(Path, "read_text", read)
+
+    def test_ABusyQueueIsReadAgain(self):
+        self.setup_main()
+        self.put(20, 21)
+        naps = []
+        with self.busy_queue(3), mock.patch.object(flow.time, "sleep", naps.append):
+            self.assertEqual([e["issue"] for e in flow.load_queue({"root": self.main})], ["20", "21"])
+        self.assertEqual(len(naps), 3)
+        self.w.issue(7)
+        with self.busy_queue(3), mock.patch.object(flow.time, "sleep"):
+            self.assertEqual(self.go("shape", "7"), 0, self.err)
+        self.began(7)
+
+    def test_AQueueThatStaysBusyIsNeverToBeDeleted(self):  # it is a good file: only bad content may say fix or delete
+        self.setup_main()
+        self.put(20)
+        q = self.main / ".factory" / "work" / "queue.json"
+        good = q.read_bytes()
+        self.w.issue(7)
+        for argv in (("shape", "7"), ("shape", "7", "--force"), ("status",), ("advance",)):
+            with self.subTest(argv), self.busy_queue(10**6), mock.patch.object(flow.time, "sleep"):
+                self.assertEqual(self.go(*argv), int(argv != ("status",)))
+                self.assertIn("queue.json can't be read: ", self.err)
+                self.assertNotIn("delete", self.err)
+                self.began()
+        self.assertEqual(q.read_bytes(), good)
+
+    def test_AQueueThatVanishedIsEmpty(self):  # removed between two looks; a failing look is never "empty"
+        self.setup_main()
+        with mock.patch.object(Path, "is_file", return_value=True):
+            self.assertEqual(flow.load_queue({"root": self.main}), [])
+        self.put(20)
+        with mock.patch.object(Path, "is_file", return_value=False):
+            self.assertEqual([e["issue"] for e in flow.load_queue({"root": self.main})], ["20"])
+
+    def test_AForcedStartReadsTheQueueFirst(self):  # else it starts, then fails, and a rerun starts it twice
+        self.setup_main()
+        self.put(7)
+        (self.main / ".factory" / "work" / "queue.json").write_text("[{", "utf-8")
+        self.w.issue(7)
+        self.assertEqual(self.go("shape", "7", "--force"), 1)
+        self.began()
+
+
+class Workspace(WorkTest):
+    """Real nested repos: the root lists `loc` before `be`."""
+
+    def setup_ws(self, root_repo="o/root"):
+        self.setup_main('project = "ws"\n[workspace]\norder = ["loc", "be"]\n[workspace.repos.be]\npath = "be"\n'
+                        '[workspace.repos.loc]\npath = "loc"\n')
+        git(self.main, "remote", "set-url", "origin", f"git@github.com:{root_repo}.git")
+        self.at = {}
+        for k in ("be", "loc"):
+            src = self.repo(name=f"{k}-src", branch="main-work", cfg=f'project = "{k}"\n')
+            git(src, "checkout", "-q", "main")
+            git(src, "merge", "-q", "main-work")
+            git(src, "remote", "set-url", "origin", f"git@github.com:o/{k}.git")
+            self.at[k] = self.main / k
+            shutil.move(str(src), str(self.at[k]))
+            self.remote_head(self.at[k])
+        return self.main
+
+    def test_AdvanceCoversEveryRepo(self):
+        self.setup_ws()
+        for k, n in (("loc", 5), ("be", 6)):
+            self.w.issue(n, f"o/{k}")
+            self.put(n, main=self.at[k])
+        self.go("advance")
+        self.assertEqual(self.started, [("o/loc", "/factory:shape 5"), ("o/be", "/factory:shape 6")], self.err)
+        self.assertIn("fx advance: starting be#6", self.out)
+
+    def test_ShipStartsItsOwnReposIssue(self):  # `fx ship be#7` from the root: the same number is open in the root's repo too
+        self.setup_ws()
+        for repo in ("o/be", "o/root"):
+            for n in (7, 12):
+                self.w.issue(n, repo)
+        wt = self.tmp / "wts" / "7-thing"
+        git(self.at["be"], "worktree", "add", "-q", "-b", "f/7-thing", str(wt))
+        fl.save_state(fl.repo_ctx(wt), issue="7", branch="f/7-thing", phase="build", tier=1)
+        write(wt / ".factory" / "work" / "7" / "packet.md", tfx.PACKET)
+        self.put(12, main=self.at["be"])
+        self.w.issue(5, "o/loc")
+        self.put(5, main=self.at["loc"])  # another repo's queue is not this ship's business
+        with mock.patch.object(fl, "run_verify", return_value=self.OK), mock.patch.object(fx, "ledger"), \
+                mock.patch.object(fx, "open_pr", return_value={"number": 1, "url": "https://github.com/o/be/pull/1"}):
+            self.assertEqual(self.go("ship", "be#7"), 0, self.err)
+        self.began(12, repo="o/be")
+        self.assertEqual(self.queue(self.at["be"]), [])
+        self.assertEqual(len((fl.git(self.main, "worktree", "list") or "").splitlines()), 1)
+
+    def test_AMemberWithoutGitHubIsSkipped(self):
+        self.setup_ws()
+        git(self.at["loc"], "remote", "remove", "origin")
+        self.w.issue(6, "o/be")
+        self.put(6, main=self.at["be"])
+        self.assertEqual(self.go("advance"), 0, self.err)
+        self.began(6, repo="o/be")
+
+    def test_OneReposFailureNeverStopsTheOthers(self):
+        for pat, text in (("git fetch.*@loc$", "could not read from remote"), ("pr list -R o/loc --state all", "HTTP 504"),
+                          ("pr list -R o/loc --state open", "HTTP 504")):
+            with self.subTest(pat):
+                self.fresh()
+                self.setup_ws()
+                for k, n in (("loc", 5), ("be", 6)):
+                    self.w.issue(n, f"o/{k}")
+                    self.put(n, main=self.at[k])
+                self.w.down = {pat: text}
+                self.assertEqual(self.go("advance"), 1)
+                self.began(6, repo="o/be")
+                self.assertIn("failed 1", self.out)
+                self.assertIn(f"fx advance: loc: `{'git fetch' if 'fetch' in pat else 'gh pr'}", self.err)
+                self.assertEqual(self.queue(self.at["loc"]), [("5", "x")])
+
+    def test_CleaningKeepsTheFolderFxRunsIn(self):  # else fx watch at the root would see one repo from then on
+        self.setup_ws()
+        wt = self.tmp / "wts" / "3-thing"
+        git(self.at["loc"], "worktree", "add", "-q", "-b", "f/3-thing", str(wt))
+        fl.save_state(fl.repo_ctx(wt), issue="3", branch="f/3-thing", pr="https://github.com/o/loc/pull/30")
+        self.w.pr(30, "f/3-thing", repo="o/loc", state="MERGED", headRefOid=fl.git(wt, "rev-parse", "HEAD"))
+        with contextlib.chdir(self.main), self.claude(), mock.patch.object(fx, "run", self.w), mock.patch.object(fx, "ledger"):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                flow.advance()
+            self.assertEqual(Path.cwd(), self.main, err.getvalue())
+        self.assertFalse(wt.exists())
+
+    def test_QueuedLinesAreUsableRefs(self):
+        self.setup_ws()
+        self.put(6, main=self.at["be"])
+        self.go("status")
+        self.assertIn("- queued: be#6 (x)", self.out)
+
+    def test_TheRootsOwnRepoAdvancesToo(self):  # fx shape 5 at the root queues in the root's repo: a pass must see it
+        self.setup_ws()
+        self.w.issue(5, "o/root")
+        self.put(5)
+        self.go("advance")
+        self.began(5, repo="o/root")
+        self.assertEqual(self.queue(), [])
+
+    def test_TheViewsListTheOrder(self):  # nothing else is read for them: its failure can't hide the table
+        self.setup_ws()
+        cfg = self.main / ".factory" / "config.toml"
+        write(cfg, cfg.read_text("utf-8").replace('["loc", "be"]', '["be"]'))
+        self.put(6, main=self.at["be"])
+        self.w.down = {"pr list -R o/(root|loc)": "HTTP 504"}
+        for argv in (("status",), ()):
+            with self.subTest(argv):
+                self.assertEqual(self.go(*argv), 0, self.err)
+                self.assertIn("issue  tier", self.out)
+        self.assertIn("fx advance: o/root: ", self.err)  # bare fx's pass says so, and the view goes on
+        self.assertIn("fx advance: loc: ", self.err)
+        with contextlib.chdir(self.main):
+            self.assertEqual([k for k, _ in flow.members()], ["be"])
+            self.assertEqual([k for k, _ in flow.members(every=True)], ["be", "loc", None])
+
+    def test_WithoutAnOrderEveryRepoIsListed(self):
+        self.setup_ws()
+        cfg = self.main / ".factory" / "config.toml"
+        write(cfg, cfg.read_text("utf-8").replace('order = ["loc", "be"]\n', ""))
+        with contextlib.chdir(self.main):
+            self.assertEqual([k for k, _ in flow.members()], ["be", "loc"])
+
+    def test_ATypoInTheOrderIsSkipped(self):
+        self.setup_ws()
+        cfg = self.main / ".factory" / "config.toml"
+        write(cfg, cfg.read_text("utf-8").replace('["loc", "be"]', '["wen", "be"]'))
+        self.w.issue(6, "o/be")
+        self.put(6, main=self.at["be"])
+        self.assertEqual(self.go("status"), 0, self.err)
+        self.assertIn("- queued: be#6 (x)", self.out)
+        self.assertIn("fx: workspace repo wen skipped: ", self.err)
+        self.assertEqual(self.go("advance"), 0, self.err)
+        self.began(6, repo="o/be")
+
+    def test_AMemberMissingFromTheOrderAdvancesToo(self):
+        self.setup_ws()
+        cfg = self.main / ".factory" / "config.toml"
+        write(cfg, cfg.read_text("utf-8").replace('["loc", "be"]', '["be"]') + '[workspace.repos.gone]\nrepo = "o/gone"\n')
+        for k in ("be", "loc"):
+            self.w.issue(5, f"o/{k}")
+            self.put(5, main=self.at[k])
+        self.assertEqual(self.go("advance"), 0, self.err)
+        self.assertEqual([r for r, _ in self.started], ["o/be", "o/loc"])
+        self.assertNotIn("skipped", self.err)
+
+    def test_ARootThatIsAMemberIsSeenOnce(self):
+        self.setup_ws()
+        cfg = self.main / ".factory" / "config.toml"
+        write(cfg, cfg.read_text("utf-8") + '[workspace.repos.me]\npath = "."\n')
+        self.w.issue(5, "o/root")
+        self.put(5)
+        with contextlib.chdir(self.main):
+            self.assertEqual([k for k, _ in flow.members(every=True)], ["loc", "be", "me"])
+
+    def test_AMemberThatCannotBeReadIsSkipped(self):  # listed or not: not cloned here, or a broken config
+        for break_it in ("gone", "toml"):
+            for order in ('["loc", "be"]', '["be"]'):
+                with self.subTest(break_it, order=order):
+                    self.fresh()
+                    self.setup_ws()
+                    cfg = self.main / ".factory" / "config.toml"
+                    write(cfg, cfg.read_text("utf-8").replace('["loc", "be"]', order))
+                    if break_it == "gone":
+                        shutil.move(str(self.at["loc"]), str(self.tmp / "elsewhere"))
+                    else:
+                        write(self.at["loc"] / ".factory" / "config.toml", "project = [")
+                    self.w.issue(6, "o/be")
+                    self.put(6, main=self.at["be"])
+                    self.assertEqual(self.go("status"), 0, self.err)
+                    self.assertIn("- queued: be#6 (x)", self.out)
+                    self.assertEqual("fx: workspace repo loc skipped: " in self.err, "loc" in order)
+                    self.assertEqual(self.go("advance"), 0, self.err)
+                    self.assertIn("fx: workspace repo loc skipped: ", self.err)
+                    self.began(6, repo="o/be")
+
+
+class Lock(WorkTest):
+    @contextlib.contextmanager
+    def other(self):  # another process holds the lock
+        (d := self.home / "locks").mkdir(parents=True, exist_ok=True)
+        fd = fl._try_lock(d / "advance.lock")  # noqa: SLF001
+        assert fd is not None
+        try:
+            yield
+        finally:
+            fl._lk(fd, False)  # noqa: SLF001
+            os.close(fd)
+
+    def test_APassSkips(self):
+        self.setup_main()
+        self.put(7)
+        self.w.issue(7)
+        with self.other():
+            self.assertEqual(self.go("advance"), 0)
+        self.assertIn("another fx is starting or advancing work; skipped this pass\nfx advance: skipped", self.out)
+        self.began()
+        self.go("advance")
+        self.began(7)
+
+    def test_ACommandRefusesAfterTheWait(self):
+        self.setup_main()
+        self.w.issue(7)
+        with mock.patch.object(flow, "LOCK_WAIT", 0.5), self.other():
+            for argv in (("shape", "7"), ("shape", "7", "--force")):
+                self.assertEqual(self.go(*argv), 1)
+                self.began()
+                self.assertEqual(self.err, "fx: waiting for another fx to finish its start or pass\nfx shape: another fx is still "
+                                           "starting or advancing work on this machine\nNext: rerun fx shape 7\n")
+
+    def test_ACommandWaitsForAShortPass(self):
+        self.setup_main()
+        self.w.issue(7)
+        other = self.other()
+        other.__enter__()
+        naps = []
+        def nap(s):  # the holder finishes while the command waits
+            naps.append(s)
+            if len(naps) == 3:
+                other.__exit__(None, None, None)
+        with mock.patch.object(flow.time, "sleep", nap):
+            self.assertEqual(self.go("shape", "7"), 0, self.err)
+        self.assertEqual(naps, [0.2] * 3)
+        self.began(7)
+        self.assertEqual(self.err.count("waiting for another fx"), 1)
+
+    def test_AStartHoldsIt(self):
+        self.setup_main()
+        self.w.issue(7)
+        seen = []
+        self.go("shape", "7", launch=lambda *a: seen.append(fl._try_lock(self.home / "locks" / "advance.lock")))  # noqa: SLF001
+        self.assertEqual(seen, [None])
+
+    def test_ItIsFreedAfterAFailure(self):
+        self.setup_main()
+        self.w.issue(7, author={"login": "stranger"})
+        self.assertEqual(self.go("shape", "7"), 1)
+        self.w.issue(7)
+        self.assertEqual(self.go("shape", "7"), 0, self.err)
+        self.assertEqual(self.err, "")
+
+    def test_AKilledProcessFreesIt(self):
+        code = ("import sys, time; sys.path[:0] = sys.argv[1:3]; import fx_flow as f\n"
+                "with f.lock() as ok:\n    print(ok, flush=True); time.sleep(60)\n")
+        p = subprocess.Popen([fx.sys.executable, "-c", code, str(fx.CORE / "bin"), str(fx.CORE / "plugins" / "factory" / "lib")],
+                             stdout=subprocess.PIPE, text=True)
+        assert p.stdout
+        self.assertEqual(p.stdout.readline().strip(), "True")
+        with flow.lock() as ok:
+            self.assertFalse(ok)
+        p.kill()
+        p.wait()
+        p.stdout.close()
+        with flow.lock() as ok:
+            self.assertTrue(ok)
+
+    def test_APassHoldsItWhileItStarts(self):
+        self.setup_main()
+        self.put(7)
+        self.w.issue(7)
+        seen = []
+        self.go("advance", launch=lambda *a: seen.append(fl._try_lock(self.home / "locks" / "advance.lock")))  # noqa: SLF001
+        self.assertEqual(seen, [None])
+
+    def test_WhatStartedWhileItWaitedIsNotStartedAgain(self):  # the pass it waited for was starting the same issue
+        for argv in (("shape", "7"), ("shape", "7", "--force")):
+            for had in ([], ["s1"]):
+                with self.subTest(argv, had=had):
+                    self.fresh()
+                    self.setup_main()
+                    self.w.issue(7)
+                    wt = self.add_wt(7, phase="shape", sessions=had) if had else None
+                    other = self.other()
+                    other.__enter__()
+                    def nap(_):  # the other fx starts it, then lets go
+                        if wt:
+                            fl.save_state(fl.repo_ctx(wt), sessions=[*had, "s7"])
+                        else:
+                            self.add_wt(7, phase="shape", sessions=["s7"])
+                        other.__exit__(None, None, None)
+                    with mock.patch.object(flow.time, "sleep", nap):
+                        self.assertEqual(self.go(*argv), 1)
+                    self.began()
+                    self.assertIn("another fx started #7 meanwhile\nNext: fx status", self.err)
+
+    def test_AnUnclearStartWhileItWaitedIsNotStartedAgain(self):  # no id to see, so the launches are counted
+        for had in (False, True):
+            with self.subTest(had=had):
+                self.fresh()
+                self.setup_main()
+                self.w.issue(7)
+                wt = self.add_wt(7, phase="shape", sessions=["s1"], launches=1) if had else None
+                other = self.other()
+                other.__enter__()
+                def nap(_):
+                    if wt:
+                        fl.save_state(fl.repo_ctx(wt), launches=2)
+                    else:
+                        self.add_wt(7, phase="shape", launches=1)
+                    other.__exit__(None, None, None)
+                with mock.patch.object(flow.time, "sleep", nap):
+                    self.assertEqual(self.go("shape", "7"), 1)
+                self.began()
+                self.assertIn("another fx started #7 meanwhile", self.err)
+
+
+class Watch(WorkTest):
+    def test_AFailedPassPrintsAndTheLoopGoesOn(self):  # Ctrl-C ends it cleanly
+        self.setup_main()
+        passes = [RuntimeError("gh down"), {"started": 1, "queued": 0, "failed": 0}, None, {"started": 0, "queued": 0, "failed": 1}]
+        with mock.patch.object(flow, "advance", side_effect=passes), mock.patch.object(fx, "collect", return_value=[]), \
+                mock.patch.object(fx, "waiting", side_effect=[["a PR"], ValueError("bad JSON")]), \
+                mock.patch.object(flow.time, "sleep", side_effect=[None, None, None, KeyboardInterrupt]) as sleep:
+            self.assertEqual(self.go("watch", "--every", "1.5m"), 0, self.err)
+        self.assertEqual([ln[6:] for ln in self.out.splitlines()], ["pass failed: gh down", "started 1, queued 0, failed 0, waiting 1",
+                                                                    "skipped", "started 0, queued 0, failed 1, waiting unknown (bad JSON)"])
+        self.assertTrue(all(re.match(r"\d\d:\d\d ", ln) for ln in self.out.splitlines()))
+        self.assertEqual([c.args for c in sleep.call_args_list], [(90.0,)] * 4)
+
+    def test_OutsideARepoItRefuses(self):
+        self.setup_main()
+        with mock.patch.object(flow.time, "sleep", side_effect=AssertionError):
+            self.assertEqual(self.go("watch", cwd=self.tmp), 1)
+        self.assertIn("fx watch: not in a github.com repo", self.err)
+
+    def test_Intervals(self):
+        self.setup_main()
+        for every, want in (("5m", 300), ("90s", 90), ("1h", 3600), ("45", 45), ("10", 10), ("24h", 86400)):
+            with self.subTest(every), mock.patch.object(flow, "advance", return_value=None), \
+                    mock.patch.object(flow.time, "sleep", side_effect=KeyboardInterrupt) as sleep:
+                self.assertEqual(self.go("watch", "--every", every), 0)
+                sleep.assert_called_once_with(want)
+        for every in ("soon", "0", "9", "-5m", "25h", "9" * 400):
+            with self.subTest(every), mock.patch.object(flow, "advance", side_effect=AssertionError):
+                self.assertEqual(self.go("watch", f"--every={every}"), 1)
+                self.assertIn(f"bad --every {every!r}\nNext: use 10s to 24h", self.err)
+        with mock.patch.object(flow, "advance", return_value=None), mock.patch.object(flow.time, "sleep", side_effect=KeyboardInterrupt) as sleep:
+            self.go("watch")
+        sleep.assert_called_once_with(300)
+
+
+class Callers(WorkTest):
+    """Who runs a pass: bare fx and a finished fx ship. fx status only looks."""
+
+    def test_BareFxAdvancesThenShowsTheQueue(self):
+        self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
+        self.put(7, 8)
+        self.w.issue(7)
+        self.w.issue(8)
+        self.assertEqual(self.go(), 0, self.err)
+        self.began(7)
+        self.assertIn("- queued: #8 (1 sessions running (max_parallel_sessions = 1))", self.out)
+
+    def test_StatusOnlyLooks(self):
+        self.setup_main()
+        self.put(7)
+        self.w.issue(7)
+        self.go("status")
+        self.began()
+        self.assertIn("- queued: #7 (x)", self.out)
+
+    def test_AFailedPassNeverHidesTheTable(self):
+        self.setup_main()
+        self.put(7)
+        self.w.down = {"git fetch": "no network"}
+        self.assertEqual(self.go(), 0)
+        self.assertIn("- queued: #7 (x)", self.out)
+        self.assertIn("fx advance: o/r: `git fetch origin` failed: no network", self.err)
+
+    def ship(self):
+        wt = self.add_wt(3, sessions=["s3"])
+        write(wt / ".factory" / "work" / "3" / "packet.md", tfx.PACKET)
+        with mock.patch.object(fl, "run_verify", return_value=self.OK), mock.patch.object(fx, "ledger"), \
+                mock.patch.object(fx, "open_pr", return_value={"number": 1, "url": "https://github.com/o/r/pull/1"}):
+            return self.go("ship", cwd=wt)
+
+    def test_ShipAdvances(self):
+        self.setup_main()
+        self.put(7)
+        self.w.issue(7)
+        self.assertEqual(self.ship(), 0, self.err)
+        self.began(7)
+        self.assertLess(self.out.index("https://github.com/o/r/pull/1"), self.out.index("Next: "))
+
+    def test_AFailedPassNeverFailsTheShip(self):
+        self.setup_main()
+        with mock.patch.object(flow, "advance", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.ship(), 0)
+        self.assertIn("fx ship: shipped, but fx advance failed: boom", self.err)
+        self.assertEqual(fl.load_json(self.tmp / "wts" / "3-thing" / ".factory" / "work" / "3" / "state.json")["ship"], "ok")
+
+    def test_AFailedShipDoesNotAdvance(self):
+        self.setup_main()
+        with mock.patch.object(flow, "advance", side_effect=AssertionError) as adv, mock.patch.dict(self.OK, ok=False):
+            self.assertEqual(self.ship(), 1)
+        adv.assert_not_called()
+
+    def test_HelpListsTheCommands(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(out := io.StringIO()):
+            fx.main(["--help"])
+        self.assertIn("advance", out.getvalue())
+        self.assertIn("watch", out.getvalue())

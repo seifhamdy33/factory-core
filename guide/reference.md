@@ -25,12 +25,14 @@ workspace.
 
 | Command | What it does |
 |---|---|
-| `fx` | Cleans every merged worktree whose tree is clean, then `fx status`. A dirty one stays and is listed. |
-| `fx status` | A table of worktrees (issue, tier, phase, last verify, PR, ship state) and **Waiting on you**: T3 PRs needing `spec-approved`, PRs to review or merge (or their `merge queue` position), `CI red: fx build <n>`, `conflict: fx build <n>`, `behind: update the branch` (when `update_branches = false`), failed ships, Blockers, merged PRs to clean. Warns when the installed plugin differs from the clone. |
-| `fx shape <ref>` | Refuses a workspace `factory:parent` issue (shape its slices). Checks intake (G6), creates the branch and worktree from `origin/HEAD`, writes `answers.md` (replies to Blockers by you or the approver), runs `setup` once, then starts the shape session in the background. Prints `Watch: claude attach <id>`. |
+| `fx` | One `fx advance` pass, then `fx status`. |
+| `fx status` | A table of worktrees (issue, tier, phase, last verify, PR, ship state) and **Waiting on you**: T3 PRs needing `spec-approved`, PRs to review or merge (or their `merge queue` position), `CI red: fx build <n>`, `conflict: fx build <n>`, `behind: update the branch` (when `update_branches = false`), `queued: #n (why)`, failed ships, Blockers, merged PRs to clean. Warns when the installed plugin differs from the clone. |
+| `fx shape <ref> [--force]` | Refuses a workspace `factory:parent` issue (shape its slices). Checks intake (G6). Then **queues** the issue instead of starting it (`queued: <why>`) when `[authority] max_parallel_sessions` sessions already run in the repo, or when an open change with a lower issue number [shares a file](workflows.md#several-changes-at-once) with it, or that change's files can't be read. `--force` skips the queue; so do a rerun on a worktree that had a session, and GitHub Actions. Waits up to 10 minutes for another `fx shape` or pass on this machine, then refuses. Otherwise it creates the branch and worktree from `origin/HEAD`, writes `answers.md` (replies to Blockers by you or the approver), runs `setup` once, then starts the shape session in the background. Prints `Watch: claude attach <id>`. |
 | `fx build <ref>` | Checks intake again, rewrites `answers.md`, and checks that a spec exists for T1+ (T1: copies the issue's spec block into the worktree; T0: the issue becomes `intent.md`), then starts a fresh build session in the background. |
 | `fx verify [--fast\|--full]` | Runs `.factory/verify` under the machine-wide slots, locks and timeouts, and records the result. |
-| `fx ship [n]` | Checks the packet, refuses uncommitted changes to tracked files, runs `verify --full`, pushes, opens the PR (labelled `tier:T<n>`; the label must exist) or updates its body (packet, then the head SHA and the `verify --full` lines, then `Closes #n`), writes the ledger row. It removes `factory:conflict` if the PR has it. The gates own the PR's tier label after that. |
+| `fx ship [n]` | Checks the packet, refuses uncommitted changes to tracked files, runs `verify --full`, pushes, opens the PR (labelled `tier:T<n>`; the label must exist) or updates its body (packet, then the head SHA and the `verify --full` lines, then `Closes #n`), writes the ledger row, then runs one `fx advance` pass (the session that shipped still counts as running, so its own slot frees later). It removes `factory:conflict` if the PR has it. The gates own the PR's tier label after that. |
+| `fx advance` | One pass over the repo, or over every workspace repo (the root's own too): cleans merged worktrees whose tree is clean (one with uncommitted changes, or commits GitHub never got, stays and is listed), drops queued issues that were closed or already started (it says which), and starts the rest in order while there is room. One whose start it can't be sure of (`claude --bg` gave no session id) leaves the queue, is reported and isn't started again: look in `claude agents`, then `fx shape <n>` if it isn't there. Safe to rerun: a second one at the same time skips (`another fx is starting or advancing work`). One issue's or repo's failure never stops the others; exit code 1 when a repo failed. Does nothing on GitHub Actions. |
+| `fx watch [--every 5m]` | `fx advance` in a loop (`90s`, `5m`, `1h`; 10s to 24h), one line per pass. A failed pass is printed and the loop goes on. Ctrl-C stops it. |
 | `fx clean <ref>` | Only when GitHub shows the PR merged: updates the ledger row, archives notes and `packet.md`, stops the sessions `fx` started, removes the worktree and branch. |
 | `fx ledger --pr <url>` | Rewrites this worktree's ledger row by hand. |
 
@@ -228,6 +230,7 @@ to the core default. `max_red_stops` and the `max_*` limits are clamped to the r
 | `[integrity] threshold_globs` | jest, vitest, eslint, tsconfig, `.coveragerc`, `.nycrc` | Threshold config (I3) |
 | `[integrity] assert`, `skip`, `suppress` | `[]` | Extra regexes added to the core lists (I2) |
 | `[authority] approver` | `""` | Login whose `spec-approved` counts; required for T3 |
+| `[authority] max_parallel_sessions` | 2 (1..8) | fx sessions at once in a repo, on one machine; the rest are queued. A session that waits for your answer counts; one that finished its turn doesn't |
 | `[authority] update_branches` | true | `false` (only exactly that): the merger logs `would update #n` and never updates a branch |
 | `[authority] auto_merge_ceiling` | 0 | Highest tier the merger merges; at most 1; -1 for none |
 | `[authority] agents` | `[]` → owner, `claude[bot]`, `factory-agent[bot]` | PR authors the merger accepts |
@@ -260,9 +263,10 @@ own `config.toml` when the base branch has none (only an onboarding PR); that af
 | Path | What | Committed? |
 |---|---|---|
 | `.factory/config.toml`, `.factory/verify` | The overlay | Yes (gate files) |
+| `.factory/work/queue.json` (in the main checkout) | Issues waiting to start, with why | No (git-ignored) |
 | `.factory/work/<n>/` (in the worktree) | `state.json` (phase, tier, spec path, session ids, PR, ship state), `progress.md` (default notes), `answers.md` (comments by you or the `[authority] approver` after the issue's first Blocker comment; empty when there is none; rebuilt by each `fx shape`/`fx build`), `packet.md`, `pr_body.md`, T1 `spec.md` or T0 `intent.md` | No (git-ignored) |
 | `docs/specs/<n>-<slug>.md` | T2/T3 specs | Yes, on the branch |
-| `~/.factory/locks/` | Verify slots and named locks | Machine-local |
+| `~/.factory/locks/` | Verify slots, named locks, and `advance.lock` (one start or pass at a time) | Machine-local |
 | `~/.factory/logs/hooks.jsonl` | Every hook and ship decision | Machine-local |
 | `~/.factory/metrics/ledger.csv`, `weekly.csv` | Per-PR cost; your weekly usage | Machine-local |
 | `~/.factory/archive/<repo>/<n>/` | Notes and packet of cleaned changes | Machine-local |
