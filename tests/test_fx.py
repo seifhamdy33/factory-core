@@ -475,6 +475,7 @@ class Flows(FactoryTest):
     def test_LaunchStartsABackgroundSession(self):  # D23: no model flags; fx returns at once and records the session
         main, wt, ctx = self.worktree()
         ok = mock.Mock(returncode=0, stdout="backgrounded \u00b7 3ed22d67-a1b2\n  claude agents  list sessions\n", stderr="")
+        os.environ["FACTORY_PHASE"] = "build"  # a build session that runs fx (tearDown puts it back)
         with mock.patch.object(fx.subprocess, "run", return_value=ok) as r, contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(fx.launch(ctx, "/factory:shape 7", "shape"), 0)
         _, bg, prompt, flag, settings = r.call_args.args[0]
@@ -482,7 +483,9 @@ class Flows(FactoryTest):
         self.assertEqual(Path(settings).parent, Path(fx.__file__).resolve().parent)  # not in the worktree
         self.assertEqual(Path(r.call_args.kwargs["cwd"]), wt)
         env = r.call_args.kwargs["env"]
-        self.assertEqual(env["FACTORY_PHASE"], "shape")
+        self.assertEqual(json.loads(Path(settings).read_text("utf-8"))["env"], {"FACTORY_PHASE": "shape"})
+        self.assertEqual((env.get("FACTORY_PHASE"), bool(env.get("PATH"))), (None, True))  # a service this call starts would
+        # hand the phase to every session without --settings; never assertNotIn: its message prints the whole environment
         self.assertNotIn("CLAUDE_CODE_USE_POWERSHELL_TOOL", set(env) - set(os.environ))
         self.assertIn("Watch: claude attach 3ed22d67-a1b2", out.getvalue())  # ids may hold hyphens
         self.assertEqual(fl.load_json(ctx["work"] / "state.json")["sessions"], ["3ed22d67-a1b2"])

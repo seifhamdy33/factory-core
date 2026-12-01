@@ -38,8 +38,9 @@ workspace.
 | `fx ledger --pr <url>` | Rewrites this worktree's ledger row by hand. |
 
 `fx` starts sessions with `claude --bg <prompt> --settings <bin/<phase>.settings.json>`: no model, effort or permission
-flags, so your settings apply. The file only sets `FACTORY_PHASE`: a background session gets the environment of whoever
-started Claude Code's background service, not of the `fx` that launched it.
+flags, so your settings apply. The file only sets `FACTORY_PHASE`, which `fx` keeps out of the environment: a background
+session gets the environment of whoever started Claude Code's background service, not of the `fx` that launched it. A
+session you resume without that file falls back to the phase in `state.json`.
 
 ## Skills
 | Skill | Who runs it | What it does |
@@ -285,7 +286,7 @@ own `config.toml` when the base branch has none (only an onboarding PR); that af
 | Variable | Set by | Effect |
 |---|---|---|
 | `FACTORY_HOME` | You | Moves `~/.factory` |
-| `FACTORY_PHASE` | `fx` (`shape` or `build`), through `--settings` | Turns the hooks on |
+| `FACTORY_PHASE` | `fx` (`shape` or `build`), through `--settings`; `factory-agent.yml` | Turns the hooks on |
 | `FACTORY_NEXT` | `factory-agent.yml` | `fx` writes the next session's prompt to this file instead of starting `claude --bg`, and works in the checkout instead of a worktree |
 | `FACTORY_OWNER` | `factory-agent.yml` | The login G6 treats as the owner, instead of `gh api user` |
 | `CLAUDE_CONFIG_DIR` | You | Moves `~/.claude`; `fx` and `ledger.py` honour it |
