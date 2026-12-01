@@ -20,6 +20,8 @@
 | `no-verify-script` | The repo has no `.factory/verify`: `fx shape` again (the shape session writes one), or add it in its own reviewed PR |
 | `fx ship`: packet refused | It names the problem: a missing heading, over 40 lines, an empty Not verified (T1+). Fix `packet.md`, rerun `fx ship <n>` |
 | `fx ship`: uncommitted changes | Verify checks the working tree but the push sends only commits. Commit them (or revert them), rerun `fx ship <n>` |
+| `fx ship`: another fx is shipping this worktree or merging into it | An `fx advance` pass or another `fx ship` has it. Rerun `fx ship <n>` when that is done |
+| `fx advance`: git could not merge the PR branch (or the base) | The worktree and its PR branch went apart on the same lines, or an untracked file is in the way. Nothing was changed: merge it by hand, then `fx ship <n>` |
 | Ship failed at a stage | `fx status` names it. Fix and rerun `fx ship <n>`, or `fx build <n>` to resume |
 | I1 "locked files changed" or "`spec_commit` not in history" | The build edited a locked test, or the branch was rebased. Re-shape; never rebase a factory branch (merge the default branch in) |
 | I1 "acceptance tests changed after the commit that added them" (T2) | After a re-shape: expected; review and merge it yourself. Otherwise the build changed a test: revert that change |
@@ -43,7 +45,7 @@ factory merger: #58 not merging: T2 > auto_merge_ceiling T1: computed T2: change
 | `author … is not an agent identity` | A PR by someone not in `[authority] agents`: merge it yourself |
 | `the hold label is on` | Remove `hold`, or merge yourself |
 | `waits for #m (open dependency)` | Its issue says `Depends on #m`: close #m, or remove the line. A PR that was already green when you closed #m needs an event of its own (a push, a label change) to be looked at again |
-| ``the `factory:conflict` label is on`` | Merge the base into its branch in the worktree, resolve it, then `fx ship`; or remove the label if you pushed the fix yourself |
+| ``the `factory:conflict` label is on`` | `fx advance` repairs it once per base commit; otherwise merge the base into its branch in the worktree, resolve it, then `fx ship`; or remove the label if you pushed the fix yourself |
 | `T<n> > auto_merge_ceiling …` | Above the ceiling: review and merge yourself. "capped by the mutation score" means the score, not the setting, set the limit |
 | `… no coverage artifact …` / coverage below 80% | Make CI upload `coverage`/`lcov.info` on `pull_request`, or add tests; meanwhile merge yourself |
 | `integrity fails: I…` | Fix the flagged problem (see the gate comment) |

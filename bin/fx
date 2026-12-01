@@ -246,8 +246,19 @@ def cmd_verify(a):
 
 def cmd_ship(a):
     w, n, _ = worktree_ctx(a.id)
+    with flow.lock(name=flow.tree_lock(w["repo"], n)) as ok:  # D30: no pass merges into it while its verify runs
+        if not ok:
+            refuse("another fx is shipping this worktree or merging into it", f"rerun fx ship {n} when it is done")
+        ship(w, n)
+    try:  # D30: a finished ship may free a slot for a queued issue (a repair's ship is already part of a pass)
+        if getattr(a, "advance", True):
+            flow.advance(main_root(w["root"]))
+    except Exception as e:  # noqa: BLE001 (the ship itself succeeded)
+        print(f"fx ship: shipped, but fx advance failed: {flow.first_line(e)}", file=sys.stderr)
+
+def ship(w, n):
     cfg, work, t, stage = w["cfg"], w["work"], int(w["state"].get("tier", 1)), "packet"
-    pr = open_pr(w)
+    pr, seen = open_pr(w), w["state"].get("launches", 0)  # D30: a session launched from now on isn't covered by this ship
     try:
         text = (work / "packet.md").read_text("utf-8") if (work / "packet.md").is_file() else ""
         if probs := (fl.packet_check(text, cfg, t) if text else ["no packet.md"]):
@@ -255,14 +266,18 @@ def cmd_ship(a):
         if dirty := fl.git(w["root"], "status", "--porcelain", "-uno"):  # verified, but the push would leave them out
             refuse("uncommitted changes: " + ", ".join(ln.split(maxsplit=1)[-1] for ln in dirty.splitlines()[:5]), f"commit them, then fx ship {n}")
         fl.save_state(w, ship="running")
+        head = fl.git(w["root"], "rev-parse", "HEAD")
         res = fl.run_verify(w, "full")
         fl.log("fx_ship", w, decision="ship" if res["ok"] else "refuse", reason=res["reason"], verify_ok=res["ok"])
         if not res["ok"]:
             stage = ",".join(res["failed"])
             refuse(f"verify --full failed ({res['reason']}: {stage})\n{res['tail']}", f"fix it, then fx ship {n}")
+        if fl.git(w["root"], "rev-parse", "HEAD") != head:  # e.g. a build started meanwhile: never push what verify didn't see
+            stage = "head"  # its work isn't finished: a pass leaves it to a session
+            refuse("the branch got commits while verify ran", f"rerun fx ship {n} when nothing else works in {w['root']}")
         stage = "push"
         run(["git", "push", "-u", "origin", w["branch"]], w["root"])
-        ev = "\n".join([f"Recorded by `fx ship` (verify --full at `{fl.git(w['root'], 'rev-parse', 'HEAD')}`):",  # D27 (B4)
+        ev = "\n".join([f"Recorded by `fx ship` (verify --full at `{head}`):",  # D27 (B4)
                         *[f"- `{ln}`" for ln in res["lines"]]])
         (work / "pr_body.md").write_text(f"{text.rstrip()}\n\n{ev}\n\nCloses #{n}\n", "utf-8")
         bf, repo = ["--body-file", work / "pr_body.md"], ["-R", w["repo"]]
@@ -275,17 +290,13 @@ def cmd_ship(a):
         if pr and flow.CONFLICT in {lb["name"] for lb in (open_pr(w) or pr).get("labels") or []}:
             run(["gh", "pr", "edit", url, *repo, "--remove-label", flow.CONFLICT], w["root"])
     except Refused:
-        fl.save_state(w, ship=f"failed:{stage}")
+        fl.save_state(w, ship=f"failed:{stage}", ship_launch=seen)
         raise
-    fl.save_state(w, pr=url, ship="ok")
+    fl.save_state(w, pr=url, ship="ok", ship_launch=seen)
     ledger(w, url)
     print(url)
     print(f"Next: as {cfg['authority']['approver'] or 'the approver'}, review the spec on {url} and add label {LABEL}."
           if t >= 3 else "Next: wait for CI; fx lists the PR under Waiting on you.")
-    try:  # D30: a finished ship may free a slot for a queued issue
-        flow.advance(main_root(w["root"]))
-    except Exception as e:  # noqa: BLE001 (the ship itself succeeded)
-        print(f"fx ship: shipped, but fx advance failed: {flow.first_line(e)}", file=sys.stderr)
 
 def cmd_ledger(a):
     ctx = fl.repo_ctx(".")
