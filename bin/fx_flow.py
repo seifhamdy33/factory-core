@@ -237,8 +237,8 @@ def why_wait(r, n, body, k):
     cap = r["cfg"]["authority"]["max_parallel_sessions"]
     return f"{k} sessions running (max_parallel_sessions = {cap})" if k >= cap else overlap(r, n, body)
 
-def first_line(e):
-    return (str(e) or type(e).__name__).splitlines()[0]
+def first_line(e):  # its first non-blank line: a message may start with a newline
+    return next((ln.strip() for ln in str(e).splitlines() if ln.strip()), type(e).__name__)
 
 def gate(ctx, key, n, body, force):
     """fx shape's gate -> True to start now; else n is queued and the reason printed. Not for --force, on Actions (nothing

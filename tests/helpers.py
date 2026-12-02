@@ -25,9 +25,10 @@ class FactoryTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.tmp = Path(self._tmp.name).resolve()
         self.home = self.tmp / "home"
-        self._env = {k: os.environ.get(k) for k in ("FACTORY_HOME", "FACTORY_PHASE")}
+        self._env = {k: os.environ.get(k) for k in ("FACTORY_HOME", "FACTORY_PHASE", "FACTORY_NEXT")}
         os.environ["FACTORY_HOME"] = str(self.home)
         os.environ.pop("FACTORY_PHASE", None)
+        os.environ.pop("FACTORY_NEXT", None)  # set on Actions: launch would write a file instead of starting claude --bg
 
     def tearDown(self):
         for k, v in self._env.items():

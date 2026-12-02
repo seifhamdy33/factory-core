@@ -376,8 +376,7 @@ class WorkTest(FlowTest):
     def setUp(self):
         super().setUp()
         self.w = Work()
-        for k in ("FACTORY_NEXT", "FACTORY_OWNER"):
-            os.environ.pop(k, None)
+        os.environ.pop("FACTORY_OWNER", None)
 
     def fresh(self):  # for a subTest that needs its own repo and home
         self.tearDown()
@@ -845,6 +844,11 @@ class Overlap(WorkTest):
         self.go("shape", "7")
         self.assertIn("queued: waits for #4 (its files are unknown: `gh api", self.out)
         self.began()
+
+    def test_TheCauseIsTheFirstNonBlankLine(self):  # a message that starts with a newline still names its cause
+        self.assertEqual(flow.first_line(RuntimeError("\n  gh: HTTP 502\nmore")), "gh: HTTP 502")
+        self.assertEqual(flow.first_line(RuntimeError("\n \n")), "RuntimeError")
+        self.assertEqual(flow.first_line(OSError()), "OSError")
 
     def test_AnUnreadableWorktreeWaits(self):  # OSError too (a file in use on Windows), not only a refusal
         self.setup_main()
