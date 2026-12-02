@@ -7,7 +7,7 @@ BUDGETS = {
     "plugins/factory/hooks/stop_verify.py": 150,
     "plugins/factory/hooks/test_lock.py": 80,
     "plugins/factory/hooks/reinject.py": 60,
-    "plugins/factory/lib/factory_lib.py": 280,  # owner 2026-11-27: raised from 200 (Windows Job Object tree kill); 2026-11-28: to 260 (G6, Phase 1c); D27: to 265 (audit A1); D30: to 280 (queue order, flow keys)
+    "plugins/factory/lib/factory_lib.py": 281,  # owner 2026-11-27: raised from 200 (Windows Job Object tree kill); 2026-11-28: to 260 (G6, Phase 1c); D27: to 265 (audit A1); D30: to 280 (queue order, flow keys); 2026-12-02: to 281 (empty packet headings, G5)
     "plugins/factory/skills/idea/SKILL.md": 50,  # D23: it now holds the interview
     "plugins/factory/skills/shape/SKILL.md": 60,
     "plugins/factory/skills/onboard/SKILL.md": 70,  # new in Phase 3 (D26), stated to the owner
