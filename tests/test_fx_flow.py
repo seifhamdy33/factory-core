@@ -3388,6 +3388,20 @@ class Slices(WorkTest):  # item 11
                     self.assertIn("may be at work", self.err)
                     self.assertEqual((self.filed(), self.stopped, self.wt.exists()), ([], [], True))
 
+    def test_FxSlicesSaysWhyItWaits(self):  # a busy session and a failed listing get the same refusal: it names which
+        busy = json.dumps([{"id": "s7", "sessionId": "s7", "kind": "background", "state": "working", "status": "busy"}])
+        for listing, why in ((busy, None), ("not json", "substring not found"), (OSError("no claude"), "no claude")):
+            with self.subTest(listing=listing):
+                self.fresh()
+                self.scene(reply=None)
+                self.assertEqual(self.go("slices", "7", listing=listing), 1)
+                if why is None:
+                    self.assertIn("may be at work in #7's worktree", self.err)
+                    self.assertNotIn("claude agents", self.err)
+                else:
+                    self.assertIn(f"may be at work in #7's worktree (`claude agents` failed: {why})", self.err)
+                self.assertEqual((self.filed(), self.stopped, self.wt.exists()), ([], [], True))
+
     def test_AResumeWaitsForTheParentsSession(self):
         self.scene()
         self.w.fail = {r"issue create .*chars": 1}
