@@ -523,11 +523,12 @@ def file_slices(r, p, iss, text):
         fx.refuse(f"#{p} is closed", "reopen it, or file the slices by hand")
     if (w := r["wts"].get(str(p))) and w["state"].get("sessions"):  # it may be halfway through its list, or be the one that runs this
         try:
-            busy = at_work(w, live_rows())
-        except NO_LIST:
-            busy = True
+            busy, why = at_work(w, live_rows()), ""
+        except NO_LIST as e:
+            busy, why = True, f" (`claude agents` failed: {first_line(e)})"
         if busy:
-            fx.refuse(f"a session may be at work in #{p}'s worktree", "wait until it ends its turn, or stop it (claude stop)")
+            fx.refuse(f"a session may be at work in #{p}'s worktree{why}", "check that `claude agents --json` works, then rerun"
+                      if why else "wait until it ends its turn, or stop it (claude stop)")
     fx.intake(r["repo"], p, iss, r["cfg"], "slices")  # G6: the list may have changed since the owner's reply
     cid, m, _, _ = parent_state(r, p)
     if m is None:
