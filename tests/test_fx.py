@@ -382,6 +382,9 @@ class Flows(FactoryTest):
         code, _, err, _ = self.fx_in(main, fake, "shape", "7")  # rerun reuses the worktree
         self.assertEqual(code, 0, err)
         self.assertEqual([c for c in fake.calls if c[0] not in ("git", "gh")], [])  # no setup key: nothing else runs
+        fake.gh["gh issue view"]["title"] = "A new title"  # a rerun after a retitle keeps the worktree's real branch
+        self.assertEqual(self.fx_in(main, fake, "shape", "7")[0], 0)
+        self.assertEqual(fl.load_json(wt / ".factory" / "work" / "7" / "state.json")["branch"], "f/7-add-the-thing")
 
     def test_ShapeRunsSetupOncePerWorktree(self):
         main = self.main_repo(cfg='project = "demo"\nsetup = ["fx-setup-probe", "--frozen"]\n')
