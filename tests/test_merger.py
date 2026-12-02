@@ -127,6 +127,10 @@ class Merger(unittest.TestCase):
         self.assertEqual(merged, [])
         self.assertIn("T1 > no auto-merge (mutation score below 40%)", out)
 
+    def test_AgentMatchIgnoresCase(self):  # logins are case-insensitive, as in G6
+        merged, out = self.run_merger(routes([DOC], '[authority]\nagents = ["My-Bot[bot]"]\n', pr={"user": {"login": "my-bot[bot]"}}))
+        self.assertIn("merging: T0 <= auto_merge_ceiling T0", out)
+
     def test_EveryConditionHolds(self):
         rows = [  # (routes overrides, expected reason)
             ({"pr": {"user": {"login": "someone"}}}, "author someone is not an agent identity (o, claude[bot]"),

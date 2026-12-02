@@ -108,7 +108,7 @@ File and line counts appear as information only. Size never raises a tier.
 `pin.json` as the artifact `factory-pin`: PR, head, spec path, spec blob hash, approver, label event id. I7 accepts a
 pin only if it came from a `pull_request_target` run of `.github/workflows/factory.yml`, matches the latest
 `spec-approved` event applied by the approver (not through an app), and the spec's current blob equals the pinned
-one. Comments never count as approval. The approver login must match exactly, case included. Pins are workflow
+one. Comments never count as approval. Logins match ignoring case, as on GitHub (the approver's here, the merger's `agents` too). Pins are workflow
 artifacts: once the repo's artifact retention expires one, I7 fails with "no factory-pin" and the approver adds the
 label again.
 

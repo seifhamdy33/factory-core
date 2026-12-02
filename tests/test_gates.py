@@ -137,6 +137,12 @@ class Gates(unittest.TestCase):
         api = self.run_gates(FakeApi(t3_routes()), action="labeled", label="spec-approved", sender="the-approver")
         self.assertEqual(self.statuses(api)["factory/integrity"][0], "success")
 
+    def test_ApproverMatchIgnoresCase(self):  # logins are case-insensitive, as in G6: the config may spell it otherwise
+        cfg = CFG.replace('"the-approver"', '"The-Approver"')
+        api = self.run_gates(FakeApi(t3_routes(**{f"contents/.factory/config.toml?ref={BASE}": b64(cfg)})),
+                             action="labeled", label="spec-approved", sender="the-approver")
+        self.assertEqual(self.statuses(api)["factory/integrity"][0], "success")
+
     def test_PinNeedsClosingIssue(self):  # a plain doc under specs_dir (no id) must never be pinned as "the spec"
         pr = fixture("pr.json") | {"body": "## Intent\nNo closing keyword."}
         r = routes(**{f"contents/{SPEC_PATH}?ref={pr['head']['sha']}": b64("# readme\n") | {"sha": "blobR"}})

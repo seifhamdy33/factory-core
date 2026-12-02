@@ -189,7 +189,7 @@ def shape(ctx, n, ref, key=None, force=False):  # -> launch's exit code, or None
         has = fl.git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
         run(["git", "worktree", "add", wt, branch] if has else ["git", "worktree", "add", "-b", branch, wt, "origin/HEAD"], main)
     m, w = re.search(r"^Parent: (\S+#\d+)\s*$", iss.get("body") or "", re.M), fl.repo_ctx(wt)
-    fl.save_state(w, issue=n, repo=repo, branch=branch, worktree=str(wt), parent=m and m.group(1),
+    fl.save_state(w, issue=n, repo=repo, branch=w["branch"], worktree=str(wt), parent=m and m.group(1),
                   phase="shape", ship=flow.reship(w), tier=label_tier(iss["labels"]), fx=(CORE / "bin" / "fx").as_posix())  # shape's PATH fallback
     answers(w, n, owners)
     cmd = shlex.split(cfg["setup"]) if isinstance(cfg["setup"], str) else cfg["setup"]  # an argv list or one string
@@ -406,7 +406,7 @@ def cmd_status(a):
         print("\n" + d)
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="fx", description="factory CLI (Phase 1, local only)")
+    p = argparse.ArgumentParser(prog="fx", description="factory CLI")
     sub = p.add_subparsers(dest="cmd")
     for name, pos, flags in (("status", [], []), ("shape", ["ref"], ["--force"]), ("advance", [], []), ("slices", ["ref"], []), ("build", ["ref"], []), ("clean", ["ref"], []),
                              ("verify", [], ["--fast", "--full"]), ("ship", ["id?"], [])):
