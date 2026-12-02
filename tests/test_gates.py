@@ -281,6 +281,9 @@ class WorkflowFiles(unittest.TestCase):
         for ref in re.findall(r"^\s*(?:- )?uses: (\S+)", text, re.M):
             self.assertRegex(ref, r"@[0-9a-f]{40}$")
         self.assertIn('echo "FACTORY_NEXT=$RUNNER_TEMP/factory-next-prompt" >> "$GITHUB_ENV"', text)  # no `claude --bg`
+        mk = re.findall(r"plugin_marketplaces: (.*)", text)  # the hooks and skills from the pinned commit, as fx and the gates
+        self.assertEqual(mk, ["${{ runner.temp }}/factory-core"] * 3)
+        self.assertEqual(text.count("fetch -q --depth 1 https://github.com/__FACTORY_CORE_REPO__ __FACTORY_CORE_SHA__"), 2)
         for ph in ("shape", "build"):  # as fx launch sets it: else the shape session's Stop hook verifies as a build
             self.assertRegex(text, rf"- name: {ph} session\n(?:\s+if: .*\n)?\s+uses: .*\n\s+env: {{FACTORY_PHASE: {ph}}}")
 
