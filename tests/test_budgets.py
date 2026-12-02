@@ -18,7 +18,7 @@ BUDGETS = {
     "ci/tier.py": 200,
     "ci/integrity.py": 200,
     "ci/merger.py": 196,  # new in Phase 2 (D24), stated to the owner; D30: to 170 (the merge queue), then 196 by the owner
-    "metrics/ledger.py": 150,
+    "metrics/ledger.py": 151,  # 2026-12-02: to 151 (headerless weekly.csv)
     "metrics/report.py": 180,  # new in Phase 3 (D26), stated to the owner
 }
 CODE_DIRS = ("ci", "plugins/factory", "bin", "metrics", "user")

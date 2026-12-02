@@ -104,7 +104,7 @@ def month(repo, fs, since, until):
                    f"{sum(f['caught'] for f in a)} of {len(a)} closed |")
     auto = [f for f in fs if f["merged"] and f["auto"]]
     ok, esc = sum(OK in f["labels"] for f in auto), sum(ESCAPED in f["labels"] for f in auto)
-    weeks = [w for w in ledger.read_csv(fl.home() / "metrics" / "weekly.csv") if w.get("week", "") >= f"{since:%G-W%V}"]
+    weeks = [w for w in ledger.read_csv(fl.home() / "metrics" / "weekly.csv", ("week", "usage_pct")) if w.get("week", "") >= f"{since:%G-W%V}"]
     out += ["", f"- G11 sample audit of auto-merged PRs: {ok} `{OK}`, {esc} `{ESCAPED}`, "
                 f"{len(auto) - ok - esc} not sampled or unmarked.",
             "- Weekly /usage %: " + (", ".join(f"{w['week']} {w.get('usage_pct') or '-'}" for w in weeks)
