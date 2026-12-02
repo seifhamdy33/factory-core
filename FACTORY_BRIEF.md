@@ -300,7 +300,7 @@ Multi-agent orchestration by default; spec-framework templates (PRDs, user stori
 - Nits left from #4's review: stale sessions/stop in one `save_state` update, a core path with spaces, a stale Blocker hash when an identical Blocker repeats. `bin/fx` (375/375, full), `plugins/factory/lib/factory_lib.py` (260/260, full).
 - `metrics/report.py`: no Sentry attribution of escaped defects (Phase 6), one repo per run, a revert counts only when the reverted PR merged in the same window (D26).
 - The merger's refusal under a 40% mutation score and onboard's "raise verification" issue are unit-tested only; the dummy scores 77%.
-- `plugins/factory/.claude-plugin/plugin.json` still says "(Phase 1)" and has no author or icon (`claude plugin validate` warnings).
+- `plugins/factory/.claude-plugin/plugin.json` has no author or icon (`claude plugin validate` warnings).
 - An empty `.claude/worktrees/factory-onboard` folder in the dummy that Windows still held open.
 
 ### Phase 0: Platform check (≈ half a day)
