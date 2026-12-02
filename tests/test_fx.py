@@ -423,6 +423,23 @@ class Flows(FactoryTest):
         self.assertEqual(self.fx_in(main, fake, "shape", "7")[0], 0)
         self.assertEqual((fl.git(new, "branch", "--show-current"), fl.git(new, "rev-parse", "HEAD")), ("f/7-add-the-thing", done))
 
+    def test_AReopenedIssueStartsFromMain(self):  # its merged branch is left on origin (no prune, or GitHub kept it)
+        main = self.main_repo()
+        self.remote_head(main)
+        fake = FakeRun({"gh issue view": {"title": "Add the Thing", "labels": [], "body": ""}})
+        self.assertEqual(self.fx_in(main, fake, "shape", "7")[0], 0)
+        wt = (main / ".." / "demo-worktrees").resolve() / "7-add-the-thing"
+        git(wt, "commit", "-q", "--allow-empty", "-m", "the merged work")
+        git(main, "update-ref", "refs/remotes/origin/f/7-add-the-thing", fl.git(wt, "rev-parse", "HEAD"))
+        git(main, "worktree", "remove", "--force", str(wt))
+        git(main, "merge", "-q", "--no-ff", "-m", "merge #7", "f/7-add-the-thing")
+        git(main, "commit", "-q", "--allow-empty", "-m", "later on main")
+        git(main, "branch", "-D", "f/7-add-the-thing")  # fx clean
+        self.remote_head(main)
+        self.assertEqual(self.fx_in(main, fake, "shape", "7")[0], 0)
+        self.assertEqual(fl.git(wt, "rev-parse", "HEAD"), fl.git(main, "rev-parse", "origin/HEAD"))
+        self.assertTrue(fake.has("git", "fetch", "origin", "--prune"))  # a branch GitHub deleted leaves no stale ref
+
     def test_AWorktreeOffItsBranchIsRefused(self):  # e.g. detached to bisect: its state would land nowhere
         main = self.main_repo()
         self.remote_head(main)

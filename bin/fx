@@ -167,7 +167,7 @@ def shape(ctx, n, ref, key=None, force=False):  # -> launch's exit code, or None
         refuse(f"#{n} is a factory:parent issue", f"shape its slices: fx slices {ref}")
     main = main_root(ctx["root"])
     if not os.environ.get("FACTORY_NEXT"):  # A4: in Actions the checkout fetched it all, and keeps no credential
-        run(["git", "fetch", "origin"], main)
+        run(["git", "fetch", "origin", "--prune"], main)
     if not fl.git(main, "rev-parse", "--verify", "--quiet", "origin/HEAD"):  # the default branch, not a hard-coded main
         fl.git(main, "remote", "set-head", "origin", "--auto")
         if not fl.git(main, "rev-parse", "--verify", "--quiet", "origin/HEAD"):
@@ -181,10 +181,11 @@ def shape(ctx, n, ref, key=None, force=False):  # -> launch's exit code, or None
         return None
     branch, wname = names(cfg, n, iss["title"], iss["labels"])
     refs = (fl.git(main, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads", "refs/remotes/origin") or "").split()
+    live = lambda r: fl.git(main, "rev-parse", "--verify", "--quiet", r) and fl.git(main, "merge-base", "--is-ancestor", r, "origin/HEAD") is None  # noqa: E731
     branch = next((b for r in sorted(refs, key=lambda r: r.startswith("origin/"))  # a retitle keeps the issue's branch: local first
-                   if fl.parse_issue(cfg["branch"], b := r.removeprefix("origin/")) == str(n)), branch)
+                   if fl.parse_issue(cfg["branch"], b := r.removeprefix("origin/")) == str(n) and live(r)), branch)  # not a merged one
     wt = worktrees(ctx).get(n) or (main / cfg["worktree_root"].format(project=cfg["project"])).resolve() / wname
-    base = f"origin/{branch}" if fl.git(main, "rev-parse", "--verify", "--quiet", f"origin/{branch}") else "origin/HEAD"
+    base = f"origin/{branch}" if live(f"origin/{branch}") else "origin/HEAD"
     if os.environ.get("FACTORY_NEXT"):  # the action runs in the checkout, not a worktree
         wt = main
         if fl.git(main, "branch", "--show-current") != branch: run(["git", "checkout", "-B", branch, base], main)  # a rerun

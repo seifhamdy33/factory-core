@@ -373,6 +373,8 @@ class Packet(unittest.TestCase):
         cfg = fl.load_cfg_text('project = "x"\n[packet.headings]\nrollback = ""\n')
         text = packet().replace("## Rollback\n", "")
         self.assertEqual(fl.packet_check(text, cfg, 0), ["missing heading '## Rollback'"])
+        cfg = fl.load_cfg_text('project = "x"\n[packet]\nheadings = "x"\n')  # not a table: the defaults, never a crash
+        self.assertEqual(fl.packet_check(text, cfg, 0), ["missing heading '## Rollback'"])
 
     def test_TooLong(self):
         self.assertIn("lines > max 40", fl.packet_check(packet() + "\n" * 30, self.cfg, 0)[0])

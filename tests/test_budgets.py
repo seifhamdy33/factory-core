@@ -7,18 +7,18 @@ BUDGETS = {
     "plugins/factory/hooks/stop_verify.py": 150,
     "plugins/factory/hooks/test_lock.py": 80,
     "plugins/factory/hooks/reinject.py": 60,
-    "plugins/factory/lib/factory_lib.py": 281,  # owner 2026-11-27: raised from 200 (Windows Job Object tree kill); 2026-11-28: to 260 (G6, Phase 1c); D27: to 265 (audit A1); D30: to 280 (queue order, flow keys); 2026-12-02: to 281 (empty packet headings, G5)
+    "plugins/factory/lib/factory_lib.py": 282,  # owner 2026-11-27: raised from 200 (Windows Job Object tree kill); 2026-11-28: to 260 (G6, Phase 1c); D27: to 265 (audit A1); D30: to 280 (queue order, flow keys); 2026-12-02: to 282 (empty or malformed packet headings, G5; owner)
     "plugins/factory/skills/idea/SKILL.md": 50,  # D23: it now holds the interview
     "plugins/factory/skills/shape/SKILL.md": 60,
     "plugins/factory/skills/onboard/SKILL.md": 70,  # new in Phase 3 (D26), stated to the owner
-    "bin/fx": 437,  # owner 2026-11-27: raised from 220 to 340 (waiting list, pin check, ship), then to 345 (setup); 2026-11-28: to 375 (G6, Phase 1c); D27: to 385 (audit A4, B3, B4); D28: to 392 (audit C, Blocker answers); D30: to 410 (fx_flow wiring), then 420, 425, 430 (all owner); 2026-12-02: to 437 (fx shape keeps the issue's branch, fx ship's F4 check; owner)
+    "bin/fx": 438,  # owner 2026-11-27: raised from 220 to 340 (waiting list, pin check, ship), then to 345 (setup); 2026-11-28: to 375 (G6, Phase 1c); D27: to 385 (audit A4, B3, B4); D28: to 392 (audit C, Blocker answers); D30: to 410 (fx_flow wiring), then 420, 425, 430 (all owner); 2026-12-02: to 438 (fx shape keeps the issue's branch, fx ship's F4 check; owner)
     "bin/fx.cmd": 1,
     "bin/fx_flow.py": 835,  # new (D30); owner: 260 -> 360 (slices) -> 430 (review round 3) -> 510 (conflict repair) -> 530 (its review fixes) -> 835 (slices)
     "ci/gates.py": 215,  # D27: raised from 200 (audit A2, A3: tier history, acceptance lock)
     "ci/tier.py": 200,
     "ci/integrity.py": 200,
     "ci/merger.py": 196,  # new in Phase 2 (D24), stated to the owner; D30: to 170 (the merge queue), then 196 by the owner
-    "metrics/ledger.py": 151,  # 2026-12-02: to 151 (headerless weekly.csv)
+    "metrics/ledger.py": 151,  # 2026-12-02: to 151 (headerless weekly.csv; owner)
     "metrics/report.py": 180,  # new in Phase 3 (D26), stated to the owner
 }
 CODE_DIRS = ("ci", "plugins/factory", "bin", "metrics", "user")

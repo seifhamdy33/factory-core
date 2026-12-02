@@ -105,6 +105,8 @@ class Ledger(FactoryTest):
         write(self.home / "metrics" / "ledger.csv", "date,repo,issue,tier,tier_src,sessions,tokens,pr,packet_ok,parent\n")
         write(self.home / "metrics" / "weekly.csv", "2026-W48,62\n2026-W49,\n")
         self.assertIn("weekly /usage %: 2026-W48 62, 2026-W49 -", self.run_cli("summary"))
+        write(self.home / "metrics" / "weekly.csv", '\ufeff"week","usage_pct"\n2026-W48,62\n')  # Excel's CSV UTF-8, quoted
+        self.assertIn("weekly /usage %: 2026-W48 62\n", self.run_cli("summary"))
 
     def test_Audit(self):
         log = [

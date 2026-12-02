@@ -67,8 +67,8 @@ def packet_ok(worktree, tier):
     return bool(ctx and p and p.is_file() and not fl.packet_check(p.read_text("utf-8"), ctx["cfg"], int(tier)))
 
 def read_csv(path, names=None):  # rows hold no embedded newlines (tokens is one-line JSON); names: the header line is optional
-    lines = Path(path).read_text("utf-8").splitlines() if Path(path).is_file() else []
-    return list(csv.DictReader(lines, fieldnames=names if names and lines and not lines[0].startswith(names[0]) else None))
+    lines = Path(path).read_text("utf-8-sig").splitlines() if Path(path).is_file() else []  # -sig: Excel's BOM
+    return list(csv.DictReader(lines, fieldnames=names if names and lines and not lines[0].lstrip('"').startswith(names[0]) else None))
 
 def cmd_append(a):
     n, tok = usage(a.branch, a.worktree)
