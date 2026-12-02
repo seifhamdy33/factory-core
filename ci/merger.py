@@ -80,7 +80,7 @@ def decide(api, n, owner):
                                                  if mutation_score(cfg) is not None else " (no mutation score recorded)"))
     if pr.get("state") != "open" or pr.get("draft"):
         why.append("not an open, ready PR")
-    if login not in agents:
+    if (login or "").lower() not in {a.lower() for a in agents}:  # logins: case-insensitive
         why.append(f"author {login} is not an agent identity ({', '.join(agents)})")
     if "hold" in (labels := {lb["name"] for lb in pr.get("labels", [])}):
         why.append("the `hold` label is on")

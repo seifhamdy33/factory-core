@@ -172,6 +172,11 @@ class Integrity(unittest.TestCase):
         evs[-1] = evs[-1] | {"actor": {"login": "the-approver"}, "performed_via_github_app": {"slug": "some-app"}}
         self.assertIn("ignored (needs the-approver, not via an app)", self.i7(self.flags(tier=2, label_events=evs)))
 
+    def test_ApproverMatchIgnoresCase(self):  # logins are case-insensitive, as in G6
+        cfg = fl.load_cfg_text('project = "x"\n[authority]\napprover = "The-Approver"\n')
+        pr, ev = case(tier=2)
+        self.assertEqual("", self.i7(integrity.check(pr, spec(), cfg, ev)))
+
     def test_PinFromPullRequestRunIgnored(self):
         pins = fixture("pins.json")
         pins[1]["run"]["event"] = "pull_request"
