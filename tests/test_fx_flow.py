@@ -1899,10 +1899,12 @@ class Watch(WorkTest):
                     mock.patch.object(flow.time, "sleep", side_effect=KeyboardInterrupt) as sleep:
                 self.assertEqual(self.go("watch", "--every", every), 0)
                 sleep.assert_called_once_with(want)
-        for every in ("soon", "0", "9", "-5m", "25h", "9" * 400):
-            with self.subTest(every), mock.patch.object(flow, "advance", side_effect=AssertionError):
+        for every in ("soon", "0", "9", "-5m", "25h", "9" * 400):  # the loop catches any pass's error: sleep ends it, never hangs
+            with self.subTest(every), mock.patch.object(flow, "advance", side_effect=AssertionError) as adv, \
+                    mock.patch.object(flow.time, "sleep", side_effect=KeyboardInterrupt) as sleep:
                 self.assertEqual(self.go("watch", f"--every={every}"), 1)
                 self.assertIn(f"bad --every {every!r}\nNext: use 10s to 24h", self.err)
+                self.assertEqual((adv.call_count, sleep.call_count), (0, 0))
         with mock.patch.object(flow, "advance", return_value=None), mock.patch.object(flow.time, "sleep", side_effect=KeyboardInterrupt) as sleep:
             self.go("watch")
         sleep.assert_called_once_with(300)
