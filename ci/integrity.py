@@ -94,11 +94,11 @@ def i7_approval(pr, spec, cfg, events):
         return f"no {LABEL} label event. {again}"
     last = max(evs, key=lambda e: e["id"])
     by = (last.get("actor") or {}).get("login")
-    if (by or "").lower() != who.lower() or last.get("performed_via_github_app"):  # logins: case-insensitive
+    if (by or "").lower() != str(who).lower() or last.get("performed_via_github_app"):  # logins: case-insensitive
         return f"{LABEL} by {by} ignored (needs {who}, not via an app). {again}"
     pins = [p["pin"] for p in events.get("pins", []) if (p.get("run") or {}).get("event") == PIN_EVENT
             and p["run"].get("path") == PIN_PATH and p["pin"].get("pr") == pr["number"]
-            and (p["pin"].get("by") or "").lower() == who.lower() and p["pin"].get("label_event_id") == last["id"]]
+            and (p["pin"].get("by") or "").lower() == str(who).lower() and p["pin"].get("label_event_id") == last["id"]]
     if not pins:
         return f"no factory-pin artifact for the latest {LABEL} event. {again}"
     if pins[-1].get("spec") != spec["path"] or pins[-1].get("blob") != events.get("spec_blob"):

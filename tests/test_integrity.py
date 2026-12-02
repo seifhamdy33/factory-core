@@ -176,6 +176,8 @@ class Integrity(unittest.TestCase):
         cfg = fl.load_cfg_text('project = "x"\n[authority]\napprover = "The-Approver"\n')
         pr, ev = case(tier=2)
         self.assertEqual("", self.i7(integrity.check(pr, spec(), cfg, ev)))
+        cfg = fl.load_cfg_text('project = "x"\n[authority]\napprover = 12345\n')  # an all-digit login left unquoted
+        self.assertIn("ignored (needs 12345", self.i7(integrity.check(pr, spec(), cfg, ev)))
 
     def test_PinFromPullRequestRunIgnored(self):
         pins = fixture("pins.json")

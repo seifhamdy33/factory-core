@@ -112,7 +112,7 @@ def pin_mode(api, ev, env, notes):
     pr, sender = ev["pull_request"], (ev.get("sender") or {}).get("login")
     cfg, cfg_notes = load_cfg(api, pr, allow_head=False)  # a PR must not pick its own approver
     who, n, head = cfg["authority"]["approver"], pr["number"], pr["head"]["sha"]
-    if cfg_notes or not who or (sender or "").lower() != who.lower():
+    if cfg_notes or not who or (sender or "").lower() != str(who).lower():
         notes.append(f"{LABEL} by {sender} ignored. Next: {who or 'the approver (set authority.approver)'} applies the label.")
         return None
     spec, blob = find_spec(api, cfg, api.get_all(f"pulls/{n}/files"), issue_of(pr), head)
