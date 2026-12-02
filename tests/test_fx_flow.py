@@ -466,6 +466,15 @@ class Cap(WorkTest):
         self.go("shape", "--force", "7", listing=busy)
         self.began(7)
 
+    def test_ARelaunchKeepsTheEarlierSessions(self):  # the cap counts a worktree while any of its sessions runs
+        self.setup_main()
+        ctx = fl.repo_ctx(self.add_wt(3, sessions=["s3a"], launches=1))  # before the patch: repo_ctx runs git
+        ok = mock.Mock(returncode=0, stdout="backgrounded · s3b\n", stderr="")
+        with mock.patch.object(fx.subprocess, "run", return_value=ok), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fx.launch(ctx, "/factory:build 3", "build"), 0)
+        st = fl.repo_ctx(ctx["root"])["state"]
+        self.assertEqual((st["sessions"], st["launches"]), (["s3a", "s3b"], 2))
+
     def test_QueuedAgainKeepsItsPlace(self):
         self.setup_main('project = "demo"\n[authority]\nmax_parallel_sessions = 1\n')
         self.add_wt(3, sessions=["s3"])
@@ -837,6 +846,21 @@ class Overlap(WorkTest):
         self.assertIn("queued: waits for #4 (its files are unknown: `gh api", self.out)
         self.began()
 
+    def test_AnUnreadableWorktreeWaits(self):  # OSError too (a file in use on Windows), not only a refusal
+        self.setup_main()
+        self.add_wt(4, changes={"other.py": "z\n"})
+        self.w.issue(4)
+        self.w.issue(7, scope=["README.md"])
+        real = flow.files_of
+        def files_of(r, n, *a):
+            if int(n) == 4:
+                raise PermissionError(13, "in use")
+            return real(r, n, *a)
+        with mock.patch.object(flow, "files_of", files_of):
+            self.go("shape", "7")
+        self.assertIn("queued: waits for #4 (its files are unknown: [Errno 13] in use)", self.out)
+        self.began()
+
     def test_AFailedPrListNeverStarts(self):
         self.setup_main()
         self.w.issue(7)
@@ -1080,6 +1104,16 @@ class Overlap(WorkTest):
                         self.began(*([] if holds else [7]))
                         self.assertEqual("waits for #3" in self.out, holds)
 
+    def test_AWorktreeWhosePRIsOpenHolds(self):  # even when its branch no longer matches `branch` (the config changed since)
+        self.setup_main()
+        self.add_wt(3, changes={"README.md": "z\n"}, pr=url(30), ship="ok")
+        self.w.pr(30, "old-scheme/three", state="OPEN")
+        self.w.issue(3, scope=["README.md"])
+        self.w.issue(7, scope=["README.md"])
+        self.go("shape", "7")
+        self.began()
+        self.assertIn("queued: waits for #3 (overlap: README.md)", self.out)
+
     def test_AFailedShipStaysListedUntilTheNextShip(self):  # a build that dies must not take the line with it
         for again in ("build", "shape"):
             with self.subTest(again):
@@ -1284,6 +1318,17 @@ class Advance(WorkTest):
         q.write_bytes(b"\xef\xbb\xbf" + good)  # Windows PowerShell writes a BOM
         self.go("shape", "7", listing=agents(("s3", "working")))
         self.assertEqual([n for n, _ in self.queue()], ["20", "21", "7"])
+
+    def test_AQueueThatIsNotUtf8IsRefusedAtOnce(self):  # an editor's UTF-16 or Latin-1: no retries, no traceback
+        self.setup_main()
+        q = self.main / ".factory" / "work" / "queue.json"
+        for bad in ('[{"issue": "7", "reason": "x"}]'.encode("utf-16"), b'[{"issue": "7", "reason": "caf\xe9"}]'):
+            with self.subTest(bad), mock.patch.object(flow.time, "sleep", side_effect=AssertionError("retried")):
+                q.parent.mkdir(parents=True, exist_ok=True)
+                q.write_bytes(bad)
+                self.assertEqual(self.go("advance"), 1)
+                self.assertEqual(q.read_bytes(), bad)
+                self.assertRegex(self.err, r"fx advance: o/r: \S+queue\.json is unreadable\n")
 
     def test_AReaderNeverSeesHalfAQueue(self):  # written beside it, then swapped in; a busy file (Windows) is tried again
         self.setup_main()
@@ -1622,6 +1667,13 @@ class Workspace(WorkTest):
             self.assertEqual([k for k, _ in flow.members()], ["be"])
             self.assertEqual([k for k, _ in flow.members(every=True)], ["be", "loc", None])
 
+    def test_ARootWithoutGitHubIsNoMember(self):  # a plain folder of repos: nothing of its own to advance
+        self.setup_ws()
+        git(self.main, "remote", "remove", "origin")
+        with contextlib.chdir(self.main):
+            self.assertIsNone(fl.repo_ctx(self.main)["repo"])
+            self.assertEqual([k for k, _ in flow.members(every=True)], ["loc", "be"])
+
     def test_WithoutAnOrderEveryRepoIsListed(self):
         self.setup_ws()
         cfg = self.main / ".factory" / "config.toml"
@@ -1824,6 +1876,15 @@ class Watch(WorkTest):
                                                                     "skipped", "started 0, queued 0, failed 1, waiting unknown (bad JSON)"])
         self.assertTrue(all(re.match(r"\d\d:\d\d ", ln) for ln in self.out.splitlines()))
         self.assertEqual([c.args for c in sleep.call_args_list], [(90.0,)] * 4)
+
+    def test_AnyKindOfFailedPassGoesOn(self):  # not only RuntimeError: a refusal, a lost file, a bad row
+        self.setup_main()
+        passes = [fx.Refused("queue.json is unreadable"), OSError("disk gone"), KeyError("number"), None]
+        with mock.patch.object(flow, "advance", side_effect=passes), \
+                mock.patch.object(flow.time, "sleep", side_effect=[None, None, None, KeyboardInterrupt]):
+            self.assertEqual(self.go("watch", "--every", "10"), 0, self.err)
+        self.assertEqual([ln[6:] for ln in self.out.splitlines()],
+                         ["pass failed: queue.json is unreadable", "pass failed: disk gone", "pass failed: 'number'", "skipped"])
 
     def test_OutsideARepoItRefuses(self):
         self.setup_main()
