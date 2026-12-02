@@ -3457,10 +3457,11 @@ class Slices(WorkTest):  # item 11
                 self.scene(reply=None)
                 self.assertEqual(self.go("slices", "7", listing=listing), 1)
                 if why is None:
-                    self.assertIn("may be at work in #7's worktree", self.err)
+                    self.assertIn("may be at work in #7's worktree\nNext: wait until it ends its turn", self.err)
                     self.assertNotIn("claude agents", self.err)
                 else:
-                    self.assertIn(f"may be at work in #7's worktree (`claude agents` failed: {why})", self.err)
+                    self.assertIn(f"may be at work in #7's worktree (`claude agents` failed: {why})\n"
+                                  "Next: check that `claude agents --json` works", self.err)
                 self.assertEqual((self.filed(), self.stopped, self.wt.exists()), ([], [], True))
 
     def test_AResumeWaitsForTheParentsSession(self):
