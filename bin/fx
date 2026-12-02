@@ -180,15 +180,20 @@ def shape(ctx, n, ref, key=None, force=False):  # -> launch's exit code, or None
     if not flow.gate(ctx, key, n, iss["body"], force):  # D30: the parallel cap, and overlap with an earlier issue
         return None
     branch, wname = names(cfg, n, iss["title"], iss["labels"])
+    refs = (fl.git(main, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads", "refs/remotes/origin") or "").split()
+    branch = next((b for r in sorted(refs, key=lambda r: r.startswith("origin/"))  # a retitle keeps the issue's branch: local first
+                   if fl.parse_issue(cfg["branch"], b := r.removeprefix("origin/")) == str(n)), branch)
     wt = worktrees(ctx).get(n) or (main / cfg["worktree_root"].format(project=cfg["project"])).resolve() / wname
+    base = f"origin/{branch}" if fl.git(main, "rev-parse", "--verify", "--quiet", f"origin/{branch}") else "origin/HEAD"
     if os.environ.get("FACTORY_NEXT"):  # the action runs in the checkout, not a worktree
         wt = main
-        base = f"origin/{branch}" if fl.git(main, "rev-parse", "--verify", "--quiet", f"origin/{branch}") else "origin/HEAD"
         if fl.git(main, "branch", "--show-current") != branch: run(["git", "checkout", "-B", branch, base], main)  # a rerun
     if not wt.exists():
         has = fl.git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
-        run(["git", "worktree", "add", wt, branch] if has else ["git", "worktree", "add", "-b", branch, wt, "origin/HEAD"], main)
+        run(["git", "worktree", "add", wt, branch] if has else ["git", "worktree", "add", "-b", branch, wt, base], main)
     m, w = re.search(r"^Parent: (\S+#\d+)\s*$", iss.get("body") or "", re.M), fl.repo_ctx(wt)
+    if w["issue"] != str(n):  # e.g. detached to bisect
+        refuse(f"{wt} is on {w['branch']}, not {branch}", f"git -C {wt} switch {branch}, then fx shape {ref}")
     fl.save_state(w, issue=n, repo=repo, branch=w["branch"], worktree=str(wt), parent=m and m.group(1),
                   phase="shape", ship=flow.reship(w), tier=label_tier(iss["labels"]), fx=(CORE / "bin" / "fx").as_posix())  # shape's PATH fallback
     answers(w, n, owners)
@@ -267,6 +272,8 @@ def ship(w, n):
             refuse(f"{work / 'packet.md'}: " + "; ".join(probs), f"fix packet.md, then fx ship {n}")
         if dirty := fl.git(w["root"], "status", "--porcelain", "-uno"):  # verified, but the push would leave them out
             refuse("uncommitted changes: " + ", ".join(ln.split(maxsplit=1)[-1] for ln in dirty.splitlines()[:5]), f"commit them, then fx ship {n}")
+        stage = "push"  # F4: refused here, before an hour of verify, not by the push
+        flow.behind(w, n)
         fl.save_state(w, ship="running")
         head = fl.git(w["root"], "rev-parse", "HEAD")
         res = fl.run_verify(w, "full")

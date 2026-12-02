@@ -237,6 +237,13 @@ def why_wait(r, n, body, k):
     cap = r["cfg"]["authority"]["max_parallel_sessions"]
     return f"{k} sessions running (max_parallel_sessions = {cap})" if k >= cap else overlap(r, n, body)
 
+def behind(w, n):  # F4: the PR branch moved on GitHub (the merger's update-branch, or another push): fx ship stops first
+    if not os.environ.get("FACTORY_NEXT"):  # A4: Actions keeps no credential
+        fx.run(["git", "fetch", "origin"], w["root"])
+    tip = fl.git(w["root"], "rev-parse", "--verify", "--quiet", f"origin/{w['branch']}")
+    if tip and fl.git(w["root"], "merge-base", "--is-ancestor", tip, "HEAD") is None:
+        fx.refuse(f"origin/{w['branch']} has commits this branch doesn't have", f"git merge origin/{w['branch']}, then fx ship {n}")
+
 def first_line(e):  # its first non-blank line: a message may start with a newline
     return next((ln.strip() for ln in str(e).splitlines() if ln.strip()), type(e).__name__)
 
