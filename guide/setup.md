@@ -166,9 +166,8 @@ optional hardening. The factory doesn't need it.
 | `[session] build_note` | `""` | One line added to every build session's context |
 | `[session] notes` | `.factory/work/{issue}/progress.md` | Your handoff notes file, per worktree |
 
-To record weekly usage for the monthly report, create `~/.factory/metrics/weekly.csv` with the header line
-`week,usage_pct`, then add one row per week (for example `2026-W48,62`), by hand or from your statusline. Without the
-header, the first row is read as the header and the report drops the rest.
+To record weekly usage for the monthly report, create `~/.factory/metrics/weekly.csv` with one row per week (for
+example `2026-W48,62`), by hand or from your statusline. The header line `week,usage_pct` is optional.
 
 The template `user/factory.toml` sets a sample `build_note`; clear it or write your own before you copy it.
 

@@ -98,6 +98,12 @@ class Report(unittest.TestCase):
             report.main(["--repo", "o/r", "--weekly", "--week", "2026W48"], api=fake_api(routes()), now=NOW)
         self.assertIn("use YYYY-Www", err.getvalue())
 
+    def test_HeaderlessWeeklyCsv(self):
+        (Path(os.environ["FACTORY_HOME"]) / "metrics" / "weekly.csv").write_text("2026-W47,31\n2026-W48,\n", "utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            report.main(["--repo", "o/r"], api=fake_api(routes()), now=NOW)
+        self.assertIn("- Weekly /usage %: 2026-W47 31, 2026-W48 -.", out.getvalue())
+
     def test_EscapedAuditAndWeeklyCsv(self):
         r = routes()
         r["pulls?state=closed&sort=updated&direction=desc&per_page=100&page=1"][1]["labels"].append({"name": "escaped"})

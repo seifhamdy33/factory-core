@@ -204,6 +204,24 @@ class Flows(FactoryTest):
         self.assertEqual((st["ship"], st["pr"]), ("ok", "https://github.com/o/r/pull/12"))
         self.assertIn("Next: wait for CI", out)
 
+    def test_ShipRefusesABranchThatMovedOnGitHub(self):  # F4: the merger's update-branch; refused before verify, not at the push
+        main, wt, ctx = self.worktree()
+        write(ctx["work"] / "packet.md", PACKET)
+        git(main, "commit", "-q", "--allow-empty", "-m", "the App's merge of main")
+        git(wt, "update-ref", "refs/remotes/origin/f/7-add-thing", fl.git(main, "rev-parse", "HEAD"))
+        fake = FakeRun({"gh pr list": [{"number": 12, "url": "https://github.com/o/r/pull/12"}]})
+        with mock.patch.object(fl, "run_verify") as verify:
+            code, _, err, _ = self.fx_in(wt, fake, "ship", "7")
+        self.assertEqual(code, 1)
+        self.assertIn("origin/f/7-add-thing has commits this branch doesn't have", err)
+        self.assertIn("Next: git merge origin/f/7-add-thing, then fx ship 7", err)
+        verify.assert_not_called()
+        self.assertTrue(fake.has("git", "fetch", "origin"))
+        self.assertFalse(fake.has("git", "push"))
+        self.assertEqual(fl.load_json(ctx["work"] / "state.json")["ship"], "failed:push")  # as the push failed before
+        git(wt, "merge", "-q", "--no-edit", "origin/f/7-add-thing")
+        self.assertEqual(self.fx_in(wt, fake, "ship", "7", verify=self.OK)[0], 0)  # merged: a fast-forward push
+
     def test_ShipRefusesBadPacketAndRedVerify(self):
         _, wt, ctx = self.worktree()
         write(ctx["work"] / "packet.md", "## Intent\nx\n")
@@ -386,6 +404,54 @@ class Flows(FactoryTest):
         self.assertEqual(self.fx_in(main, fake, "shape", "7")[0], 0)
         self.assertEqual(fl.load_json(wt / ".factory" / "work" / "7" / "state.json")["branch"], "f/7-add-the-thing")
 
+    def test_ARetitleKeepsTheIssuesBranch(self):  # a removed worktree, its branch kept locally or only on origin
+        main = self.main_repo()
+        self.remote_head(main)
+        fake = FakeRun({"gh issue view": {"title": "Add the Thing", "labels": [], "body": ""}})
+        self.assertEqual(self.fx_in(main, fake, "shape", "7")[0], 0)
+        wt = (main / ".." / "demo-worktrees").resolve() / "7-add-the-thing"
+        git(wt, "commit", "-q", "--allow-empty", "-m", "earlier work")
+        done = fl.git(wt, "rev-parse", "HEAD")
+        git(main, "worktree", "remove", "--force", str(wt))
+        fake.gh["gh issue view"]["title"] = "A new title"
+        self.assertEqual(self.fx_in(main, fake, "shape", "7")[0], 0)
+        new = wt.with_name("7-a-new-title")
+        self.assertEqual((fl.git(new, "branch", "--show-current"), fl.git(new, "rev-parse", "HEAD")), ("f/7-add-the-thing", done))
+        git(main, "update-ref", "refs/remotes/origin/f/7-add-the-thing", done)  # pushed; then the local branch is gone
+        git(main, "worktree", "remove", "--force", str(new))
+        git(main, "branch", "-D", "f/7-add-the-thing")
+        self.assertEqual(self.fx_in(main, fake, "shape", "7")[0], 0)
+        self.assertEqual((fl.git(new, "branch", "--show-current"), fl.git(new, "rev-parse", "HEAD")), ("f/7-add-the-thing", done))
+
+    def test_AReopenedIssueStartsFromMain(self):  # its merged branch is left on origin (no prune, or GitHub kept it)
+        main = self.main_repo()
+        self.remote_head(main)
+        fake = FakeRun({"gh issue view": {"title": "Add the Thing", "labels": [], "body": ""}})
+        self.assertEqual(self.fx_in(main, fake, "shape", "7")[0], 0)
+        wt = (main / ".." / "demo-worktrees").resolve() / "7-add-the-thing"
+        git(wt, "commit", "-q", "--allow-empty", "-m", "the merged work")
+        git(main, "update-ref", "refs/remotes/origin/f/7-add-the-thing", fl.git(wt, "rev-parse", "HEAD"))
+        git(main, "worktree", "remove", "--force", str(wt))
+        git(main, "merge", "-q", "--no-ff", "-m", "merge #7", "f/7-add-the-thing")
+        git(main, "commit", "-q", "--allow-empty", "-m", "later on main")
+        git(main, "branch", "-D", "f/7-add-the-thing")  # fx clean
+        self.remote_head(main)
+        self.assertEqual(self.fx_in(main, fake, "shape", "7")[0], 0)
+        self.assertEqual(fl.git(wt, "rev-parse", "HEAD"), fl.git(main, "rev-parse", "origin/HEAD"))
+        self.assertTrue(fake.has("git", "fetch", "origin", "--prune"))  # a branch GitHub deleted leaves no stale ref
+
+    def test_AWorktreeOffItsBranchIsRefused(self):  # e.g. detached to bisect: its state would land nowhere
+        main = self.main_repo()
+        self.remote_head(main)
+        fake = FakeRun({"gh issue view": {"title": "Add the Thing", "labels": [], "body": ""}})
+        self.assertEqual(self.fx_in(main, fake, "shape", "7")[0], 0)
+        wt = (main / ".." / "demo-worktrees").resolve() / "7-add-the-thing"
+        git(wt, "checkout", "-q", "--detach")
+        code, _, err, launch = self.fx_in(main, fake, "shape", "7")
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"{wt} is on HEAD, not f/7-add-the-thing\nNext: git -C", err)
+        launch.assert_not_called()
+
     def test_ShapeRunsSetupOncePerWorktree(self):
         main = self.main_repo(cfg='project = "demo"\nsetup = ["fx-setup-probe", "--frozen"]\n')
         self.remote_head(main)
@@ -474,6 +540,11 @@ class Flows(FactoryTest):
             git(main, "branch", "-D", "f/7-add-the-thing")
             self.assertEqual(call("shape", "7")[0], 0)
             self.assertEqual(fl.git(main, "rev-parse", "HEAD"), done)
+            fake.gh["gh issue view"]["title"] = "A new title"  # a retitle, in another fresh checkout: the same branch
+            git(main, "checkout", "-q", "main")
+            git(main, "branch", "-D", "f/7-add-the-thing")
+            self.assertEqual(call("shape", "7")[0], 0)
+            self.assertEqual((fl.git(main, "branch", "--show-current"), fl.git(main, "rev-parse", "HEAD")), ("f/7-add-the-thing", done))
 
     def test_LaunchStartsABackgroundSession(self):  # D23: no model flags; fx returns at once and records the session
         main, wt, ctx = self.worktree()

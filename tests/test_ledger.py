@@ -101,6 +101,13 @@ class Ledger(FactoryTest):
         self.assertIn("shipped=5 t2=2 t3=0 paired=1 packet_ok=5/5 declared_tier=0", out)
         self.assertIn("weekly /usage %: 2026-W48 42, 2026-W49 -", out)
 
+    def test_SummaryHeaderlessWeekly(self):
+        write(self.home / "metrics" / "ledger.csv", "date,repo,issue,tier,tier_src,sessions,tokens,pr,packet_ok,parent\n")
+        write(self.home / "metrics" / "weekly.csv", "2026-W48,62\n2026-W49,\n")
+        self.assertIn("weekly /usage %: 2026-W48 62, 2026-W49 -", self.run_cli("summary"))
+        write(self.home / "metrics" / "weekly.csv", '\ufeff"week","usage_pct"\n2026-W48,62\n')  # Excel's CSV UTF-8, quoted
+        self.assertIn("weekly /usage %: 2026-W48 62\n", self.run_cli("summary"))
+
     def test_Audit(self):
         log = [
             {"hook": "stop_verify", "session_id": "a", "decision": "block", "verify_ok": False},

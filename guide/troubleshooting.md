@@ -19,6 +19,7 @@
 | `lock-timeout` | Another worktree's verify holds the slot or lock. Wait, or raise `verify_slots` in `~/.factory/config.toml` |
 | `no-verify-script` | The repo has no `.factory/verify`: `fx shape` again (the shape session writes one), or add it in its own reviewed PR |
 | `fx ship`: packet refused | It names the problem: a missing heading, over 40 lines, an empty Not verified (T1+). Fix `packet.md`, rerun `fx ship <n>` |
+| `fx ship`: `origin/<branch> has commits this branch doesn't have` | The PR branch moved on GitHub (the merger's update-branch, or a push from elsewhere). `git merge origin/<branch>`, then rerun `fx ship <n>` |
 | `fx ship`: uncommitted changes | Verify checks the working tree but the push sends only commits. Commit them (or revert them), rerun `fx ship <n>` |
 | `fx ship`: another fx is shipping this worktree or merging into it | An `fx advance` pass or another `fx ship` has it. Rerun `fx ship <n>` when that is done |
 | `fx advance`: git could not merge the PR branch (or the base) | The worktree and its PR branch went apart on the same lines, or an untracked file is in the way. Nothing was changed: merge it by hand, then `fx ship <n>` |
