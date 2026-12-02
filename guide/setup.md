@@ -112,7 +112,8 @@ org repo nothing starts: the workflow checks the event's sender against the repo
 1. In a `claude` session in the repo, run `/install-github-app`. It installs the Claude GitHub app and stores the
    `CLAUDE_CODE_OAUTH_TOKEN` secret. Runs bill to your Claude subscription.
 2. Copy `plugins/factory/templates/factory-agent.yml` to `.github/workflows/factory-agent.yml`; fill in
-   `__FACTORY_CORE_REPO__` and `__FACTORY_CORE_SHA__` as for the gates. (Onboarding does this if you say yes.)
+   `__FACTORY_CORE_REPO__` and `__FACTORY_CORE_SHA__` as for the gates. (Onboarding does this if you say yes.) The
+   sessions load the plugin from a checkout of that SHA, so `fx`, the hooks and the skills always match.
 3. Create the `factory` label.
 
 What the workflow does to keep repo code away from write tokens: the checkout keeps no credential
