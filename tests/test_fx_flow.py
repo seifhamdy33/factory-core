@@ -376,8 +376,7 @@ class WorkTest(FlowTest):
     def setUp(self):
         super().setUp()
         self.w = Work()
-        for k in ("FACTORY_NEXT", "FACTORY_OWNER"):
-            os.environ.pop(k, None)
+        os.environ.pop("FACTORY_OWNER", None)
 
     def fresh(self):  # for a subTest that needs its own repo and home
         self.tearDown()
@@ -470,8 +469,7 @@ class Cap(WorkTest):
         self.setup_main()
         ctx = fl.repo_ctx(self.add_wt(3, sessions=["s3a"], launches=1))  # before the patch: repo_ctx runs git
         ok = mock.Mock(returncode=0, stdout="backgrounded \u00b7 s3b\n", stderr="")
-        with mock.patch.dict(os.environ), mock.patch.object(fx.subprocess, "run", return_value=ok), contextlib.redirect_stdout(io.StringIO()):
-            os.environ.pop("FACTORY_NEXT", None)  # on Actions it would write the prompt there instead
+        with mock.patch.object(fx.subprocess, "run", return_value=ok), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(fx.launch(ctx, "/factory:build 3", "build"), 0)
         st = fl.repo_ctx(ctx["root"])["state"]
         self.assertEqual((st["sessions"], st["launches"]), (["s3a", "s3b"], 2))
@@ -846,6 +844,11 @@ class Overlap(WorkTest):
         self.go("shape", "7")
         self.assertIn("queued: waits for #4 (its files are unknown: `gh api", self.out)
         self.began()
+
+    def test_TheCauseIsTheFirstNonBlankLine(self):  # a message that starts with a newline still names its cause
+        self.assertEqual(flow.first_line(RuntimeError("\n  gh: HTTP 502\nmore")), "gh: HTTP 502")
+        self.assertEqual(flow.first_line(RuntimeError("\n \n")), "RuntimeError")
+        self.assertEqual(flow.first_line(OSError()), "OSError")
 
     def test_AnUnreadableWorktreeWaits(self):  # OSError too (a file in use on Windows), not only a refusal
         self.setup_main()
