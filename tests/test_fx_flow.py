@@ -469,8 +469,9 @@ class Cap(WorkTest):
     def test_ARelaunchKeepsTheEarlierSessions(self):  # the cap counts a worktree while any of its sessions runs
         self.setup_main()
         ctx = fl.repo_ctx(self.add_wt(3, sessions=["s3a"], launches=1))  # before the patch: repo_ctx runs git
-        ok = mock.Mock(returncode=0, stdout="backgrounded · s3b\n", stderr="")
-        with mock.patch.object(fx.subprocess, "run", return_value=ok), contextlib.redirect_stdout(io.StringIO()):
+        ok = mock.Mock(returncode=0, stdout="backgrounded \u00b7 s3b\n", stderr="")
+        with mock.patch.dict(os.environ), mock.patch.object(fx.subprocess, "run", return_value=ok), contextlib.redirect_stdout(io.StringIO()):
+            os.environ.pop("FACTORY_NEXT", None)  # on Actions it would write the prompt there instead
             self.assertEqual(fx.launch(ctx, "/factory:build 3", "build"), 0)
         st = fl.repo_ctx(ctx["root"])["state"]
         self.assertEqual((st["sessions"], st["launches"]), (["s3a", "s3b"], 2))
@@ -1328,7 +1329,7 @@ class Advance(WorkTest):
                 q.write_bytes(bad)
                 self.assertEqual(self.go("advance"), 1)
                 self.assertEqual(q.read_bytes(), bad)
-                self.assertRegex(self.err, r"fx advance: o/r: \S+queue\.json is unreadable\n")
+                self.assertRegex(self.err, r"fx advance: o/r: [^\n]*queue\.json is unreadable\n")
 
     def test_AReaderNeverSeesHalfAQueue(self):  # written beside it, then swapped in; a busy file (Windows) is tried again
         self.setup_main()
@@ -1899,10 +1900,12 @@ class Watch(WorkTest):
                     mock.patch.object(flow.time, "sleep", side_effect=KeyboardInterrupt) as sleep:
                 self.assertEqual(self.go("watch", "--every", every), 0)
                 sleep.assert_called_once_with(want)
-        for every in ("soon", "0", "9", "-5m", "25h", "9" * 400):
-            with self.subTest(every), mock.patch.object(flow, "advance", side_effect=AssertionError):
+        for every in ("soon", "0", "9", "-5m", "25h", "9" * 400):  # the loop catches any pass's error: sleep ends it, never hangs
+            with self.subTest(every), mock.patch.object(flow, "advance", side_effect=AssertionError) as adv, \
+                    mock.patch.object(flow.time, "sleep", side_effect=KeyboardInterrupt) as sleep:
                 self.assertEqual(self.go("watch", f"--every={every}"), 1)
                 self.assertIn(f"bad --every {every!r}\nNext: use 10s to 24h", self.err)
+                self.assertEqual((adv.call_count, sleep.call_count), (0, 0))
         with mock.patch.object(flow, "advance", return_value=None), mock.patch.object(flow.time, "sleep", side_effect=KeyboardInterrupt) as sleep:
             self.go("watch")
         sleep.assert_called_once_with(300)
@@ -3451,7 +3454,7 @@ class Slices(WorkTest):  # item 11
 
     def test_FxSlicesSaysWhyItWaits(self):  # a busy session and a failed listing get the same refusal: it names which
         busy = json.dumps([{"id": "s7", "sessionId": "s7", "kind": "background", "state": "working", "status": "busy"}])
-        for listing, why in ((busy, None), ("not json", "substring not found"), (OSError("no claude"), "no claude")):
+        for listing, why in ((busy, None), ("not json", ".+"), (OSError("no claude"), "no claude")):  # .+: Python's own words
             with self.subTest(listing=listing):
                 self.fresh()
                 self.scene(reply=None)
@@ -3460,8 +3463,8 @@ class Slices(WorkTest):  # item 11
                     self.assertIn("may be at work in #7's worktree\nNext: wait until it ends its turn", self.err)
                     self.assertNotIn("claude agents", self.err)
                 else:
-                    self.assertIn(f"may be at work in #7's worktree (`claude agents` failed: {why})\n"
-                                  "Next: check that `claude agents --json` works", self.err)
+                    self.assertRegex(self.err, re.escape("may be at work in #7's worktree (`claude agents` failed: ") + why +
+                                     re.escape(")\nNext: check that `claude agents --json` works"))
                 self.assertEqual((self.filed(), self.stopped, self.wt.exists()), ([], [], True))
 
     def test_AResumeWaitsForTheParentsSession(self):
