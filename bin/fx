@@ -406,7 +406,7 @@ def cmd_status(a):
         print("\n" + d)
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="fx", description="factory CLI (Phase 1, local only)")
+    p = argparse.ArgumentParser(prog="fx", description="factory CLI")
     sub = p.add_subparsers(dest="cmd")
     for name, pos, flags in (("status", [], []), ("shape", ["ref"], ["--force"]), ("advance", [], []), ("slices", ["ref"], []), ("build", ["ref"], []), ("clean", ["ref"], []),
                              ("verify", [], ["--fast", "--full"]), ("ship", ["id?"], [])):
