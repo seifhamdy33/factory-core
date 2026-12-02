@@ -469,8 +469,7 @@ class Cap(WorkTest):
         self.setup_main()
         ctx = fl.repo_ctx(self.add_wt(3, sessions=["s3a"], launches=1))  # before the patch: repo_ctx runs git
         ok = mock.Mock(returncode=0, stdout="backgrounded \u00b7 s3b\n", stderr="")
-        with mock.patch.dict(os.environ), mock.patch.object(fx.subprocess, "run", return_value=ok), contextlib.redirect_stdout(io.StringIO()):
-            os.environ.pop("FACTORY_NEXT", None)  # on Actions it would write the prompt there instead
+        with mock.patch.object(fx.subprocess, "run", return_value=ok), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(fx.launch(ctx, "/factory:build 3", "build"), 0)
         st = fl.repo_ctx(ctx["root"])["state"]
         self.assertEqual((st["sessions"], st["launches"]), (["s3a", "s3b"], 2))
