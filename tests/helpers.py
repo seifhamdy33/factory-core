@@ -1,5 +1,5 @@
 """Shared test fixtures: temp FACTORY_HOME, throwaway git repos with an overlay."""
-import importlib.util, json, os, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 CORE = Path(__file__).resolve().parents[1]
@@ -18,6 +18,21 @@ PASS_SCRIPT = '#!/bin/sh\necho "factory-verify: lint PASS 1s"\necho "factory-ver
 def git(cwd, *args):
     subprocess.run(["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", *args], cwd=cwd,
                    check=True, capture_output=True)
+
+
+_built, _keep = {}, []  # key -> a repo as a builder left it; each git call costs ~30 ms on Windows CI, a copy far less
+
+
+def built(key, dest, build):
+    """dest = a fresh copy of what `build(dest)` made for `key` (and the same GIT_* env) earlier in this run, else built."""
+    key = (key, tuple(sorted((k, v) for k, v in os.environ.items() if k.startswith("GIT_"))))  # e.g. Repair's author
+    if kept := _built.get(key):
+        return Path(shutil.copytree(kept, dest, symlinks=True))
+    build(dest)
+    if not _keep:
+        _keep.append(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))  # removed at exit
+    _built[key] = shutil.copytree(dest, Path(_keep[0].name) / str(len(_built)), symlinks=True)
+    return dest
 
 
 class FactoryTest(unittest.TestCase):
@@ -41,7 +56,10 @@ class FactoryTest(unittest.TestCase):
 
     def repo(self, branch="f/7-add-thing", cfg='project = "demo"\n', verify=PASS_SCRIPT, name="repo"):
         """A git repo on `branch` (origin github.com:o/r) with the overlay committed and .factory/work/ ignored."""
-        root = self.tmp / name
+        return built(("repo", branch, cfg, verify), self.tmp / name, lambda root: self._repo(root, branch, cfg, verify))
+
+    @staticmethod
+    def _repo(root, branch, cfg, verify):
         root.mkdir()
         git(root, "init", "-q", "-b", "main")
         git(root, "commit", "-q", "--allow-empty", "-m", "init")
@@ -55,7 +73,6 @@ class FactoryTest(unittest.TestCase):
         write(root / "src" / "app.py", "x = 1\n")
         git(root, "add", "-A")
         git(root, "commit", "-q", "-m", "overlay")
-        return root
 
     def build_ctx(self, spec=None, **kw):
         """repo() plus state.json phase=build (as `fx build` leaves it) and an optional work-dir spec.md."""
