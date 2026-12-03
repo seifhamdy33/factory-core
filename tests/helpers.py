@@ -16,8 +16,8 @@ PASS_SCRIPT = '#!/bin/sh\necho "factory-verify: lint PASS 1s"\necho "factory-ver
 
 
 def git(cwd, *args):
-    subprocess.run(["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", *args], cwd=cwd,
-                   check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "gc.auto=0",  # no detached
+                    "-c", "maintenance.auto=false", *args], cwd=cwd, check=True, capture_output=True)  # gc while built() copies
 
 
 _built, _keep = {}, []  # key -> a repo as a builder left it; each git call costs ~30 ms on Windows CI, a copy far less
@@ -31,7 +31,7 @@ def built(key, dest, build):
     build(dest)
     if not _keep:
         _keep.append(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))  # removed at exit
-    _built[key] = shutil.copytree(dest, Path(_keep[0].name) / str(len(_built)), symlinks=True)
+    _built[key] = shutil.copytree(dest, Path(tempfile.mkdtemp(dir=_keep[0].name)) / "repo", symlinks=True)  # never reused
     return dest
 
 
