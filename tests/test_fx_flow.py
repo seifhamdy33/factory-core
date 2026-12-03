@@ -4,7 +4,7 @@ import argparse, contextlib, io, json, os, re, shutil, subprocess, tempfile, uni
 from pathlib import Path
 from unittest import mock
 
-from tests.helpers import FactoryTest, fl, git, write
+from tests.helpers import FactoryTest, built, fl, git, write
 from tests import test_fx as tfx
 from tests.test_fx import FakeRun, fx, pr, repo_entry
 
@@ -16,13 +16,14 @@ class FlowTest(FactoryTest):
     remote_head, OK = tfx.Flows.remote_head, tfx.Flows.OK
 
     def setup_main(self, cfg='project = "demo"\n'):
-        main = self.main_repo(cfg=cfg)
-        write(main / "README.md", "# demo\n")
-        git(main, "add", "-A")
-        git(main, "commit", "-q", "-m", "code")
-        self.remote_head(main)
-        self.main = main
-        return main
+        def build(main):
+            self.main_repo(cfg=cfg)
+            write(main / "README.md", "# demo\n")
+            git(main, "add", "-A")
+            git(main, "commit", "-q", "-m", "code")
+            self.remote_head(main)
+        self.main = built(("setup_main", cfg), self.tmp / "repo", build)
+        return self.main
 
 
 class Down(FakeRun):
@@ -408,7 +409,8 @@ class WorkTest(FlowTest):
         if spec is not None:
             write(wt / ".factory" / "work" / str(n) / "spec.md", spec)
             state["spec_path"] = f".factory/work/{n}/spec.md"
-        fl.save_state(fl.repo_ctx(wt), issue=str(n), branch=f"f/{n}-thing", **({"phase": "build", "tier": 1} | state))
+        ctx = {"work": wt / ".factory" / "work" / str(n), "state": {}}  # all save_state reads: repo_ctx(wt) would cost 3 git calls
+        fl.save_state(ctx, issue=str(n), branch=f"f/{n}-thing", **({"phase": "build", "tier": 1} | state))
         return wt
 
     @contextlib.contextmanager
@@ -1562,18 +1564,19 @@ class Workspace(WorkTest):
     """Real nested repos: the root lists `loc` before `be`."""
 
     def setup_ws(self, root_repo="o/root"):
-        self.setup_main('project = "ws"\n[workspace]\norder = ["loc", "be"]\n[workspace.repos.be]\npath = "be"\n'
-                        '[workspace.repos.loc]\npath = "loc"\n')
-        git(self.main, "remote", "set-url", "origin", f"git@github.com:{root_repo}.git")
-        self.at = {}
-        for k in ("be", "loc"):
-            src = self.repo(name=f"{k}-src", branch="main-work", cfg=f'project = "{k}"\n')
-            git(src, "checkout", "-q", "main")
-            git(src, "merge", "-q", "main-work")
-            git(src, "remote", "set-url", "origin", f"git@github.com:o/{k}.git")
-            self.at[k] = self.main / k
-            shutil.move(str(src), str(self.at[k]))
-            self.remote_head(self.at[k])
+        def build(main):
+            self.setup_main('project = "ws"\n[workspace]\norder = ["loc", "be"]\n[workspace.repos.be]\npath = "be"\n'
+                            '[workspace.repos.loc]\npath = "loc"\n')
+            git(main, "remote", "set-url", "origin", f"git@github.com:{root_repo}.git")
+            for k in ("be", "loc"):
+                src = self.repo(name=f"{k}-src", branch="main-work", cfg=f'project = "{k}"\n')
+                git(src, "checkout", "-q", "main")
+                git(src, "merge", "-q", "main-work")
+                git(src, "remote", "set-url", "origin", f"git@github.com:o/{k}.git")
+                shutil.move(str(src), str(main / k))
+                self.remote_head(main / k)
+        self.main = built(("setup_ws", root_repo), self.tmp / "repo", build)
+        self.at = {k: self.main / k for k in ("be", "loc")}
         return self.main
 
     def test_AdvanceCoversEveryRepo(self):
@@ -2002,7 +2005,9 @@ class Repair(WorkTest):  # item 10: real git merges; GitHub, claude and ship are
     def setUp(self):
         super().setUp()
         self.w = RepairWork()
-        os.environ |= {f"GIT_{w}_{k}": "t@example.com" if k == "EMAIL" else "t" for w in ("AUTHOR", "COMMITTER") for k in ("NAME", "EMAIL")}
+        env = mock.patch.dict(os.environ, {f"GIT_{w}_{k}": "t@example.com" if k == "EMAIL" else "t" for w in ("AUTHOR", "COMMITTER") for k in ("NAME", "EMAIL")})
+        env.start()
+        self.addCleanup(env.stop)  # not into later tests
 
     def scene(self, theirs="README.md", label=True, cfg="", tier=1, **state):
         self.setup_main(f'project = "demo"\n[authority]\napprover = "owner"\n{cfg}')

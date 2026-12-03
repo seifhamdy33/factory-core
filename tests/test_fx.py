@@ -2,7 +2,7 @@ import contextlib, importlib.machinery, importlib.util, io, json, os, shutil
 from pathlib import Path
 from unittest import mock
 
-from tests.helpers import CORE, FactoryTest, fl, git, write
+from tests.helpers import CORE, FactoryTest, built, fl, git, write
 
 _loader = importlib.machinery.SourceFileLoader("fx", str(CORE / "bin" / "fx"))
 _spec = importlib.util.spec_from_loader("fx", _loader)
@@ -162,10 +162,11 @@ class Waiting(FactoryTest):
 
 class Flows(FactoryTest):
     def main_repo(self, **kw):
-        main = self.repo(branch="main-work", **kw)  # the overlay lands on main, as after the overlay PR merges
-        git(main, "checkout", "-q", "main")
-        git(main, "merge", "-q", "main-work")
-        return main
+        def build(main):
+            self.repo(branch="main-work", **kw)  # the overlay lands on main, as after the overlay PR merges
+            git(main, "checkout", "-q", "main")
+            git(main, "merge", "-q", "main-work")
+        return built(("main_repo", tuple(sorted(kw.items()))), self.tmp / kw.get("name", "repo"), build)
 
     def worktree(self, issue="7", branch="f/7-add-thing", **state):
         """A main checkout on `main` plus a linked worktree on the factory branch, as `fx shape` leaves it."""
