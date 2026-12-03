@@ -159,12 +159,13 @@ The run log line for each PR starts `factory merger: #<n> merging:` or `not merg
 
 | Job | Trigger | What it does |
 |---|---|---|
-| `interview` | `@factory` in an issue you open, or in your comment | Runs `/factory:idea on GitHub: #<n>`: questions as issue comments, the spec into the issue, then asks for the `factory` label |
+| `interview` | `@factory` in an issue you open, or in your comment | Runs `/factory:idea on GitHub: #<n>`: questions as issue comments, the spec into the issue, then asks for the `factory` label. A change across workspace repos is split from the CLI only (`/factory:idea`) |
 | `agent` | You add the `factory` label | `fx shape`, then a shape session, then a fresh build session, in one Actions run (90 min limit), with the plugin's hooks in force. With `FACTORY_NEXT` set, `fx` writes each next prompt to a file and the next step runs it. |
 
 ## Evidence packet
 `.factory/work/<n>/packet.md`, from `plugins/factory/templates/packet.md`. `fx ship` refuses it unless:
-- every configured heading is present (`[packet.headings]` maps them to your PR template; `[packet] extra` adds more);
+- every configured heading is present (`[packet.headings]` maps them to your PR template, one heading each, else the
+  defaults apply; `[packet] extra` adds more);
 - it is at most `max_lines` (40);
 - for T1+, "Not verified" isn't empty (if your `not_verified` heading lacks those words, add a `Not verified: …` line).
 

@@ -446,11 +446,30 @@ class Flows(FactoryTest):
         fake = FakeRun({"gh issue view": {"title": "Add the Thing", "labels": [], "body": ""}})
         self.assertEqual(self.fx_in(main, fake, "shape", "7")[0], 0)
         wt = (main / ".." / "demo-worktrees").resolve() / "7-add-the-thing"
+        git(wt, "commit", "-q", "--allow-empty", "-m", "work")  # the branch has work, so a retitle keeps it
         git(wt, "checkout", "-q", "--detach")
         code, _, err, launch = self.fx_in(main, fake, "shape", "7")
         self.assertEqual(code, 1, err)
         self.assertIn(f"{wt} is on HEAD, not f/7-add-the-thing\nNext: git -C", err)
         launch.assert_not_called()
+        fake.gh["gh issue view"]["title"] = "A new title"  # its work dir still names #7: no second worktree on the branch
+        code, _, err, launch = self.fx_in(main, fake, "shape", "7")
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"{wt} is on HEAD, not f/7-add-the-thing\nNext: git -C", err)
+        self.assertFalse((wt.parent / "7-a-new-title").exists())
+        launch.assert_not_called()
+
+    def test_ADetachedWorktreeWithoutWorkIsLeft(self):  # its branch has nothing to keep: a retitle starts afresh
+        main = self.main_repo()
+        self.remote_head(main)
+        fake = FakeRun({"gh issue view": {"title": "Add the Thing", "labels": [], "body": ""}})
+        self.assertEqual(self.fx_in(main, fake, "shape", "7")[0], 0)
+        wt = (main / ".." / "demo-worktrees").resolve() / "7-add-the-thing"
+        git(wt, "checkout", "-q", "--detach")
+        fake.gh["gh issue view"]["title"] = "A new title"
+        code, _, err, launch = self.fx_in(main, fake, "shape", "7")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fl.git(wt.parent / "7-a-new-title", "branch", "--show-current"), "f/7-a-new-title")
 
     def test_ShapeRunsSetupOncePerWorktree(self):
         main = self.main_repo(cfg='project = "demo"\nsetup = ["fx-setup-probe", "--frozen"]\n')

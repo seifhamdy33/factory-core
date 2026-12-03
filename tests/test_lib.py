@@ -376,6 +376,13 @@ class Packet(unittest.TestCase):
         cfg = fl.load_cfg_text('project = "x"\n[packet]\nheadings = "x"\n')  # not a table: the defaults, never a crash
         self.assertEqual(fl.packet_check(text, cfg, 0), ["missing heading '## Rollback'"])
 
+    def test_SharedOverlayHeadingKeepsCheck(self):  # G5: two keys on one heading would let one section stand for both
+        cfg = fl.load_cfg_text('project = "x"\n[packet.headings]\nneeds_you = "## Intent"\n')
+        text = packet().replace("## Needs you\n", "")
+        self.assertEqual(fl.packet_check(text, cfg, 0), ["missing heading '## Needs you'"])
+        cfg = fl.load_cfg_text('project = "x"\n[packet.headings]\nintent = "## Notes"\nneeds_you = "## Swapped"\n')
+        self.assertEqual(cfg["packet"]["headings"]["needs_you"], "## Swapped")  # distinct values still apply
+
     def test_TooLong(self):
         self.assertIn("lines > max 40", fl.packet_check(packet() + "\n" * 30, self.cfg, 0)[0])
 

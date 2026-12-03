@@ -57,7 +57,8 @@ def load_cfg_text(text, project=""):  # project: the overlay's, else the repo na
         cfg[sec][key] = min(hi, max(lo, math.floor(v))) if num(v := cfg[sec][key]) else DEFAULTS[sec][key]
     cfg["authority"]["update_branches"] = cfg["authority"]["update_branches"] is not False  # anything else: the default
     hd = cfg["packet"]["headings"] if isinstance(cfg["packet"]["headings"], dict) else {}  # G5: no heading is dropped
-    cfg["packet"]["headings"] = DEFAULTS["packet"]["headings"] | {k: v for k, v in hd.items() if isinstance(v, str) and v}
+    hd = DEFAULTS["packet"]["headings"] | {k: v.strip() for k, v in hd.items() if isinstance(v, str) and v.strip()}
+    cfg["packet"]["headings"] = hd if len(set(hd.values())) == len(hd) else dict(DEFAULTS["packet"]["headings"])  # one each
     return cfg
 
 def deps(body) -> list[int]:  # an issue's `Depends on #n` lines (fx writes one into each slice after the first)
