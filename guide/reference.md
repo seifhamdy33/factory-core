@@ -165,7 +165,7 @@ The run log line for each PR starts `factory merger: #<n> merging:` or `not merg
 ## Evidence packet
 `.factory/work/<n>/packet.md`, from `plugins/factory/templates/packet.md`. `fx ship` refuses it unless:
 - every configured heading is present (`[packet.headings]` maps them to your PR template, one heading each, else the
-  defaults apply; `[packet] extra` adds more);
+  defaults apply and the refusal says so; `[packet] extra` adds more);
 - it is at most `max_lines` (40);
 - for T1+, "Not verified" isn't empty (if your `not_verified` heading lacks those words, add a `Not verified: …` line).
 
