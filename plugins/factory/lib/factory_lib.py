@@ -18,7 +18,7 @@ DEFAULTS = {
     "authority": {"approver": "", "auto_merge_ceiling": 0, "agents": [], "max_parallel_sessions": 2, "max_slices": 8,
                   "max_auto_slices": 3, "max_rebuilds": 1, "update_branches": True}, "coverage": {"artifact": "coverage",
                                                                                                    "path": "lcov.info", "changed_lines_min": 80},
-    "packet": {"max_lines": 40, "extra": [], "headings": dict(zip(PACKET_KEYS, (
+    "packet": {"max_lines": 40, "extra": [], "clash": False, "headings": dict(zip(PACKET_KEYS, (
         "## Intent", "## Acceptance checks", "## What changed", "## Needs you", "## Not verified", "## Rollback")))},
 }
 USER_DEFAULTS = {"verify_slots": 2, "lock_wait_s": 300, "session": {"build_note": "", "notes": ".factory/work/{issue}/progress.md"}}
@@ -58,7 +58,7 @@ def load_cfg_text(text, project=""):  # project: the overlay's, else the repo na
     cfg["authority"]["update_branches"] = cfg["authority"]["update_branches"] is not False  # anything else: the default
     hd = cfg["packet"]["headings"] if isinstance(cfg["packet"]["headings"], dict) else {}  # G5: no heading is dropped
     hd = DEFAULTS["packet"]["headings"] | {k: v.strip() for k, v in hd.items() if isinstance(v, str) and v.strip()}
-    cfg["packet"]["headings"] = hd if len(set(hd.values())) == len(hd) else dict(DEFAULTS["packet"]["headings"])  # one each
+    cfg["packet"] |= {"clash": (c := len(set(hd.values())) < len(hd)), "headings": dict(DEFAULTS["packet"]["headings"]) if c else hd}
     return cfg
 
 def deps(body) -> list[int]:  # an issue's `Depends on #n` lines (fx writes one into each slice after the first)
@@ -269,6 +269,7 @@ def log(hook, ctx=None, **fields):
 def packet_check(text, cfg, tier):  # -> list of problems (empty = ok); tier is an int 0..3
     pk, lines, present = cfg["packet"], text.splitlines(), {ln.strip() for ln in text.splitlines()}
     probs = [f"missing heading {h!r}" for h in dict.fromkeys([*pk["headings"].values(), *pk["extra"]]) if h and h not in present]
+    probs += ["[packet.headings] gives two keys one heading: the defaults apply"] if probs and pk.get("clash") else []
     if len(lines) > pk["max_lines"]:
         probs.append(f"{len(lines)} lines > max {pk['max_lines']}")
     nv = pk["headings"]["not_verified"]
