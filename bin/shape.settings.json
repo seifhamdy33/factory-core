@@ -1,1 +1,1 @@
-{"env": {"FACTORY_PHASE": "shape"}}
+{"env": {"FACTORY_PHASE": "shape"}, "enabledPlugins": {"factory@factory-core": true}}

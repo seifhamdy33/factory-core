@@ -590,14 +590,16 @@ class Flows(FactoryTest):
         self.assertIn("claude --bg did not start: Workspace not trusted.", str(e.exception))
         self.assertIn("Next: fix the cause above, then rerun fx shape", str(e.exception))
 
-    def test_TheSettingsFileSetsThePhase(self):  # the background service keeps the environment of whoever started it (#20)
+    def test_TheSettingsFileSetsThePhase(self):  # the background service keeps the environment of whoever started it (#20);
+        # it also enables the plugin, so its gates run in a fresh worktree even when the user enables it only per project
         main, wt, ctx = self.worktree()
         ok = mock.Mock(returncode=0, stdout="backgrounded \u00b7 3ed22d67\n", stderr="")
         for phase in ("shape", "build"):
             with mock.patch.object(fx.subprocess, "run", return_value=ok) as r, contextlib.redirect_stdout(io.StringIO()):
                 fx.launch(ctx, f"/factory:{phase} 7", phase)
             cmd = r.call_args.args[0]
-            self.assertEqual(json.loads(Path(cmd[cmd.index("--settings") + 1]).read_text("utf-8")), {"env": {"FACTORY_PHASE": phase}})
+            self.assertEqual(json.loads(Path(cmd[cmd.index("--settings") + 1]).read_text("utf-8")),
+                             {"env": {"FACTORY_PHASE": phase}, "enabledPlugins": {"factory@factory-core": True}})
 
     def test_CleanNeedsMerged(self):
         main, wt, ctx = self.worktree(pr="https://github.com/o/r/pull/12", sessions=["aa11", "bb22"])
