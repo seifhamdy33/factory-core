@@ -1,1 +1,1 @@
-{"env": {"FACTORY_PHASE": "build"}}
+{"env": {"FACTORY_PHASE": "build"}, "enabledPlugins": {"factory@factory-core": true}}
